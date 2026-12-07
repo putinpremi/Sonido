@@ -110,3 +110,29 @@ export interface LyricsConfig {
   offsetMs: number;
   provider: string;
 }
+
+export interface EqBandConfig {
+  enabled: boolean;
+  filterType: "peaking" | "lowShelf" | "highShelf" | "lowPass" | "highPass";
+  freqHz: number;
+  gainDb: number;
+  q: number;
+}
+
+export interface EqConfig {
+  enabled: boolean;
+  preset: string;
+  preampDb: number;
+  autoPreamp: boolean;
+  bassShelfDb: number;
+  tiltDb: number;
+  profileName: string | null;
+  bands: EqBandConfig[];
+}
+
+export interface EqStateResponse {
+  config: EqConfig;
+  effectivePreampDb: number;
+  curveFreqsHz: number[];
+  curveGainsDb: number[];
+}

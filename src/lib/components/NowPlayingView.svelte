@@ -4,7 +4,7 @@
   interface Props {
     currentTrack: TrackInfo | null;
     coverUrl: string;
-    echoLogo: string;
+    sonidoLogo: string;
     palette: ColorPalette;
     isPlaying: boolean;
     isBuffering: boolean;
@@ -34,7 +34,7 @@
   let {
     currentTrack,
     coverUrl,
-    echoLogo,
+    sonidoLogo,
     isPlaying,
     isBuffering,
     positionMs,
@@ -98,7 +98,7 @@
         class="np-art-frame"
         style={!lowEndMode && isPlaying ? `transform: scale(${1 + beat * 0.018});` : ""}
       >
-        <img src={coverUrl || echoLogo} alt={currentTrack?.title || "Echo"} />
+        <img src={coverUrl || sonidoLogo} alt={currentTrack?.title || "Sonido"} />
       </div>
     </div>
 

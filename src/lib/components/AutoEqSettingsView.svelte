@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { AudioDeviceInfo, ResolverStatus } from "../types";
+  import type { AudioDeviceInfo, EqConfig, EqStateResponse, ResolverStatus } from "../types";
 
   interface Props {
     themeMode: "dark" | "light";
@@ -7,11 +7,16 @@
     audioDevices: AudioDeviceInfo[];
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
+    eqState: EqStateResponse;
     onSetTheme: (mode: "dark" | "light") => void;
     onSetLowEnd: (enabled: boolean) => void;
     onSelectAudioDevice: (name: string) => void;
     onRefreshDevices: () => void;
     onClearCache: () => void;
+    onUpdateEqConfig: (config: EqConfig) => void;
+    onSelectEqPreset: (preset: string) => void;
+    onImportAutoeqFile: () => void;
+    onImportAutoeqText: (text: string, name?: string) => Promise<void>;
     formatBytes: (bytes: number) => string;
   }
 
@@ -21,17 +26,105 @@
     audioDevices,
     preferredDevice,
     resolverStatus,
+    eqState,
     onSetTheme,
     onSetLowEnd,
     onSelectAudioDevice,
     onRefreshDevices,
     onClearCache,
+    onUpdateEqConfig,
+    onSelectEqPreset,
+    onImportAutoeqFile,
+    onImportAutoeqText,
     formatBytes,
   }: Props = $props();
 
-  let targetMode = $state("Flat Reference (Apple Pure)");
-  let bassGain = $state(0.0);
-  let tiltGain = $state(0.0);
+  let pasteOpen = $state(false);
+  let pasteName = $state("");
+  let pasteText = $state("");
+  let pasteError = $state<string | null>(null);
+
+  const eq = $derived(eqState.config);
+
+  function cloneEq(overrides: Partial<EqConfig> = {}): EqConfig {
+    return {
+      ...eq,
+      bands: eq.bands.map((b) => ({ ...b })),
+      ...overrides,
+    };
+  }
+
+  function updateBandGain(index: number, gainDb: number) {
+    const bands = eq.bands.map((b, i) => (i === index ? { ...b, gainDb } : { ...b }));
+    onUpdateEqConfig({
+      ...eq,
+      preset: eq.preset === "autoeq" ? "autoeq" : "custom",
+      bands,
+    });
+  }
+
+  function toggleBand(index: number) {
+    const bands = eq.bands.map((b, i) => (i === index ? { ...b, enabled: !b.enabled } : { ...b }));
+    onUpdateEqConfig({
+      ...eq,
+      preset: eq.preset === "autoeq" ? "autoeq" : "custom",
+      bands,
+    });
+  }
+
+  function formatFreq(hz: number): string {
+    if (hz >= 1000) {
+      const k = hz / 1000;
+      return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+    }
+    return `${Math.round(hz)}`;
+  }
+
+  function shortFilterTag(filterType: string): string {
+    switch (filterType) {
+      case "lowShelf":
+        return "LS";
+      case "highShelf":
+        return "HS";
+      case "lowPass":
+        return "LP";
+      case "highPass":
+        return "HP";
+      default:
+        return "PK";
+    }
+  }
+
+  const curvePath = $derived.by(() => {
+    const freqs = eqState.curveFreqsHz;
+    const gains = eqState.curveGainsDb;
+    if (!freqs.length || freqs.length !== gains.length) {
+      return "M 0 75 L 600 75";
+    }
+    const minLog = Math.log10(20);
+    const maxLog = Math.log10(20000);
+    const pts = freqs.map((f, i) => {
+      const x = ((Math.log10(Math.max(20, Math.min(20000, f))) - minLog) / (maxLog - minLog)) * 600;
+      const g = Math.max(-14, Math.min(14, gains[i]));
+      const y = 75 - (g / 14) * 62;
+      return `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
+    });
+    return pts.join(" ");
+  });
+
+  const curveFillPath = $derived(`${curvePath} L 600 75 L 0 75 Z`);
+
+  async function submitPasteAutoeq() {
+    pasteError = null;
+    try {
+      await onImportAutoeqText(pasteText, pasteName.trim() || undefined);
+      pasteOpen = false;
+      pasteText = "";
+      pasteName = "";
+    } catch (e) {
+      pasteError = String(e);
+    }
+  }
 </script>
 
 <section class="settings-root">
@@ -115,58 +208,208 @@
       </div>
     </div>
 
-    <!-- Frequency Response Preview Card (Monochrome Liquid Glass) -->
+    <!-- Real-Time Parametric DSP & AutoEQ Engine -->
     <div class="glass-card span-wide">
-      <div class="card-top">
+      <div class="card-top eq-head">
         <div>
-          <h3>Frequency Response Target</h3>
-          <p>Preview EQ response curve shaping (visual reference)</p>
+          <div class="eq-title-row">
+            <h3>Real-Time AutoEQ &amp; Parametric DSP</h3>
+            <span class="eq-badge" class:active={eq.enabled}>
+              {eq.enabled ? "DSP ACTIVE" : "BYPASSED"}
+            </span>
+            {#if eq.profileName}
+              <span class="eq-profile-pill">{eq.profileName}</span>
+            {/if}
+          </div>
+          <p>
+            64-bit Rust biquad chain in the audio callback · Effective Preamp:
+            <strong>{eqState.effectivePreampDb >= 0 ? "+" : ""}{eqState.effectivePreampDb.toFixed(1)} dB</strong>
+          </p>
         </div>
-        <select class="glass-select" bind:value={targetMode}>
-          <option>Flat Reference (Apple Pure)</option>
-          <option>Harman Neutral</option>
-          <option>Warm Acoustic</option>
-        </select>
+
+        <div class="eq-head-actions">
+          <select
+            class="glass-select"
+            value={eq.preset}
+            aria-label="EQ Target Preset"
+            onchange={(e) => onSelectEqPreset((e.target as HTMLSelectElement).value)}
+          >
+            <option value="flat">Flat Reference (Apple Pure)</option>
+            <option value="harman">Harman Neutral</option>
+            <option value="warm">Warm Acoustic</option>
+            <option value="vocal">Vocal Clarity</option>
+            <option value="vshape">V-Shape Punch</option>
+            {#if eq.preset === "autoeq"}
+              <option value="autoeq">AutoEQ: {eq.profileName ?? "Imported"}</option>
+            {/if}
+            {#if eq.preset === "custom"}
+              <option value="custom">Custom Curve</option>
+            {/if}
+          </select>
+
+          <button type="button" class="glass-btn" onclick={onImportAutoeqFile}>
+            Import AutoEQ .txt
+          </button>
+          <button type="button" class="glass-btn" onclick={() => (pasteOpen = !pasteOpen)}>
+            {pasteOpen ? "Close Paste" : "Paste Profile"}
+          </button>
+          <button type="button" class="glass-btn" onclick={() => onSelectEqPreset("flat")}>
+            Reset
+          </button>
+
+          <button
+            type="button"
+            class="ios-switch"
+            class:on={eq.enabled}
+            aria-label="Toggle Parametric EQ DSP"
+            aria-pressed={eq.enabled}
+            onclick={() => onUpdateEqConfig(cloneEq({ enabled: !eq.enabled }))}
+          >
+            <span class="knob"></span>
+          </button>
+        </div>
       </div>
 
-      <div class="curve-box">
+      {#if pasteOpen}
+        <div class="autoeq-paste-box">
+          <div class="paste-row">
+            <input
+              type="text"
+              class="glass-input"
+              placeholder="Profile name (optional, e.g. Sennheiser HD 600)"
+              bind:value={pasteName}
+            />
+            <button type="button" class="glass-btn primary" onclick={submitPasteAutoeq}>
+              Apply AutoEQ
+            </button>
+          </div>
+          <textarea
+            class="glass-textarea"
+            rows="4"
+            placeholder="Paste EqualizerAPO / AutoEQ parametric text (Preamp: -6.2 dB&#10;Filter 1: ON PK Fc 105 Hz Gain 5.5 dB Q 0.70)"
+            bind:value={pasteText}
+          ></textarea>
+          {#if pasteError}
+            <p class="paste-error">{pasteError}</p>
+          {/if}
+        </div>
+      {/if}
+
+      <div class="curve-box" class:dimmed={!eq.enabled}>
         <svg viewBox="0 0 600 150" preserveAspectRatio="none" class="curve-svg">
-          <line x1="0" y1="38" x2="600" y2="38" stroke="currentColor" stroke-opacity="0.1" />
-          <line x1="0" y1="75" x2="600" y2="75" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="4 4" />
-          <line x1="0" y1="112" x2="600" y2="112" stroke="currentColor" stroke-opacity="0.1" />
+          <line x1="0" y1="13" x2="600" y2="13" stroke="currentColor" stroke-opacity="0.08" />
+          <line x1="0" y1="44" x2="600" y2="44" stroke="currentColor" stroke-opacity="0.08" />
+          <line x1="0" y1="75" x2="600" y2="75" stroke="currentColor" stroke-opacity="0.18" stroke-dasharray="4 4" />
+          <line x1="0" y1="106" x2="600" y2="106" stroke="currentColor" stroke-opacity="0.08" />
+          <line x1="0" y1="137" x2="600" y2="137" stroke="currentColor" stroke-opacity="0.08" />
+          <path d={curveFillPath} fill="currentColor" fill-opacity="0.08" />
           <path
-            d={`M 0 ${75 - bassGain * 4} C 150 ${75 - bassGain * 2}, 300 ${75 + tiltGain * 2}, 600 ${75 - tiltGain * 4}`}
+            d={curvePath}
             fill="none"
             stroke="currentColor"
             stroke-width="2.4"
-            stroke-opacity="0.9"
-          />
-          <path
-            d="M 0 75 C 140 62, 260 92, 420 68 C 500 58, 560 80, 600 76"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-opacity="0.35"
+            stroke-opacity={eq.enabled ? "0.94" : "0.35"}
           />
         </svg>
+        <div class="curve-axis">
+          <span>20 Hz</span>
+          <span>100 Hz</span>
+          <span>1 kHz</span>
+          <span>10 kHz</span>
+          <span>20 kHz</span>
+        </div>
       </div>
 
       <div class="sliders-row">
         <label class="slider-control">
           <div class="slider-head">
-            <span>Bass Shelf</span>
-            <strong>{bassGain >= 0 ? "+" : ""}{bassGain.toFixed(1)} dB</strong>
+            <span>Bass Shelf (105 Hz)</span>
+            <strong>{eq.bassShelfDb >= 0 ? "+" : ""}{eq.bassShelfDb.toFixed(1)} dB</strong>
           </div>
-          <input type="range" min="-6" max="6" step="0.5" bind:value={bassGain} />
+          <input
+            type="range"
+            min="-6"
+            max="12"
+            step="0.5"
+            value={eq.bassShelfDb}
+            oninput={(e) =>
+              onUpdateEqConfig(cloneEq({ bassShelfDb: parseFloat((e.target as HTMLInputElement).value) }))}
+          />
         </label>
 
         <label class="slider-control">
           <div class="slider-head">
-            <span>Spectral Tilt</span>
-            <strong>{tiltGain >= 0 ? "+" : ""}{tiltGain.toFixed(1)} dB/oct</strong>
+            <span>Spectral Tilt (1 kHz Pivot)</span>
+            <strong>{eq.tiltDb >= 0 ? "+" : ""}{eq.tiltDb.toFixed(1)} dB</strong>
           </div>
-          <input type="range" min="-4" max="4" step="0.5" bind:value={tiltGain} />
+          <input
+            type="range"
+            min="-6"
+            max="6"
+            step="0.5"
+            value={eq.tiltDb}
+            oninput={(e) =>
+              onUpdateEqConfig(cloneEq({ tiltDb: parseFloat((e.target as HTMLInputElement).value) }))}
+          />
         </label>
+
+        <label class="slider-control">
+          <div class="slider-head">
+            <span>Preamp Trim ({eq.autoPreamp ? "Auto Headroom" : "Manual"})</span>
+            <strong>{eq.preampDb >= 0 ? "+" : ""}{eq.preampDb.toFixed(1)} dB</strong>
+          </div>
+          <div class="preamp-row">
+            <input
+              type="range"
+              min="-12"
+              max="6"
+              step="0.5"
+              value={eq.preampDb}
+              oninput={(e) =>
+                onUpdateEqConfig(cloneEq({ preampDb: parseFloat((e.target as HTMLInputElement).value) }))}
+            />
+            <button
+              type="button"
+              class="mini-pill"
+              class:on={eq.autoPreamp}
+              onclick={() => onUpdateEqConfig(cloneEq({ autoPreamp: !eq.autoPreamp }))}
+              title="Automatically attenuate preamp by peak positive EQ boost to prevent clipping"
+            >
+              Auto {eq.autoPreamp ? "ON" : "OFF"}
+            </button>
+          </div>
+        </label>
+      </div>
+
+      <!-- Parametric / Graphic Band Rack -->
+      <div class="bands-grid" class:dimmed={!eq.enabled}>
+        {#each eq.bands as band, i (i)}
+          <div class="band-col" class:disabled={!band.enabled}>
+            <span class="band-gain">
+              {band.gainDb >= 0 ? "+" : ""}{band.gainDb.toFixed(1)}
+            </span>
+            <input
+              class="band-slider"
+              type="range"
+              min="-12"
+              max="12"
+              step="0.5"
+              aria-label={`Band ${formatFreq(band.freqHz)} Hz gain`}
+              value={band.gainDb}
+              oninput={(e) => updateBandGain(i, parseFloat((e.target as HTMLInputElement).value))}
+            />
+            <button
+              type="button"
+              class="band-freq-btn"
+              class:off={!band.enabled}
+              onclick={() => toggleBand(i)}
+              title={`Toggle ${formatFreq(band.freqHz)} Hz (${band.filterType}, Q=${band.q.toFixed(2)})`}
+            >
+              <span>{formatFreq(band.freqHz)}</span>
+              <small>{shortFilterTag(band.filterType)}</small>
+            </button>
+          </div>
+        {/each}
       </div>
     </div>
 
@@ -395,19 +638,211 @@
   }
 
   .curve-box {
+    position: relative;
     width: 100%;
-    height: 140px;
+    height: 152px;
     border-radius: 18px;
     background: var(--bg-card);
     border: 1px solid var(--glass-border);
-    padding: 10px 14px;
+    padding: 10px 14px 22px;
     color: var(--text-primary);
+    transition: opacity 0.16s ease;
+  }
+
+  .curve-box.dimmed,
+  .bands-grid.dimmed {
+    opacity: 0.45;
   }
 
   .curve-svg {
     width: 100%;
     height: 100%;
     display: block;
+  }
+
+  .curve-axis {
+    position: absolute;
+    left: 14px;
+    right: 14px;
+    bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.66rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+
+  .eq-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .eq-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .eq-badge,
+  .eq-profile-pill {
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--bg-glass-pill);
+    color: var(--text-secondary);
+  }
+
+  .eq-badge.active {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: transparent;
+  }
+
+  .eq-head-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .autoeq-paste-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px;
+    border-radius: 18px;
+    background: var(--bg-card);
+    border: 1px solid var(--glass-border);
+  }
+
+  .paste-row {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .glass-input,
+  .glass-textarea {
+    width: 100%;
+    border: 1px solid var(--glass-border);
+    background: var(--bg-glass-pill);
+    color: var(--text-primary);
+    border-radius: 12px;
+    padding: 8px 12px;
+    font-size: 0.8rem;
+    font-family: inherit;
+    outline: none;
+  }
+
+  .glass-textarea {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    resize: vertical;
+  }
+
+  .glass-btn.primary {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: transparent;
+    font-weight: 600;
+  }
+
+  .paste-error {
+    margin: 0;
+    color: #ff6b6b;
+    font-size: 0.76rem;
+  }
+
+  .preamp-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .mini-pill {
+    border: 1px solid var(--glass-border);
+    background: var(--bg-glass-pill);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .mini-pill.on {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: transparent;
+  }
+
+  .bands-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(58px, 1fr));
+    gap: 8px;
+    padding: 12px 10px;
+    border-radius: 18px;
+    background: var(--bg-card);
+    border: 1px solid var(--glass-border);
+    transition: opacity 0.16s ease;
+  }
+
+  .band-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .band-col.disabled {
+    opacity: 0.45;
+  }
+
+  .band-gain {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .band-slider {
+    writing-mode: vertical-lr;
+    direction: rtl;
+    width: 24px;
+    height: 112px;
+    cursor: pointer;
+  }
+
+  .band-freq-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+    border: 1px solid var(--glass-border);
+    background: var(--bg-glass-pill);
+    color: var(--text-primary);
+    border-radius: 10px;
+    padding: 4px 7px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+    width: 100%;
+  }
+
+  .band-freq-btn.off {
+    text-decoration: line-through;
+    color: var(--text-muted);
+  }
+
+  .band-freq-btn small {
+    font-size: 0.6rem;
+    font-weight: 500;
+    color: var(--text-muted);
   }
 
   .sliders-row {

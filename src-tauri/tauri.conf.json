@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Echo",
+  "productName": "Sonido",
   "version": "0.1.0",
-  "identifier": "com.echo.player",
+  "identifier": "com.sonido.player",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Echo",
+        "title": "Sonido",
         "width": 1060,
         "height": 720,
         "minWidth": 820,

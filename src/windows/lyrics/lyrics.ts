@@ -183,15 +183,15 @@ async function boot() {
     console.error("lyrics initial fetch failed:", err);
   }
 
-  await listen<LyricsTrack>("echo://lyrics", (e) => {
+  await listen<LyricsTrack>("sonido://lyrics", (e) => {
     lyrics = e.payload;
     renderedLineIdx = -99;
   });
-  await listen<LyricsConfig>("echo://lyrics-config", (e) => {
+  await listen<LyricsConfig>("sonido://lyrics-config", (e) => {
     config = e.payload;
     applyConfigStyles();
   });
-  await listen<ColorPalette>("echo://palette", (e) => {
+  await listen<ColorPalette>("sonido://palette", (e) => {
     applyPalette(e.payload);
   });
 }

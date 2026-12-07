@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
+use audio::dsp::{parse_autoeq_text, EqConfig, EqStateResponse};
 use audio::engine::AudioEngine;
 use media_controls::SystemMediaManager;
 use metadata::{demo_track_info, read_track_metadata, scan_audio_folder};
@@ -39,6 +40,7 @@ pub struct AppState {
     pub current_lyrics: Arc<Mutex<Option<LyricsTrack>>>,
     pub glow_config: Arc<Mutex<GlowConfig>>,
     pub lyrics_config: Arc<Mutex<LyricsConfig>>,
+    pub eq_config_path: PathBuf,
 }
 
 impl AppState {
@@ -63,7 +65,7 @@ fn spawn_palette_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
         if let Ok(mut guard) = current_palette.lock() {
             *guard = palette.clone();
         }
-        let _ = app.emit("echo://palette", &palette);
+        let _ = app.emit("sonido://palette", &palette);
     });
 }
 
@@ -94,7 +96,7 @@ fn spawn_lyrics_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
         if let Ok(mut guard) = current_lyrics.lock() {
             *guard = Some(resolved.clone());
         }
-        let _ = app.emit("echo://lyrics", &resolved);
+        let _ = app.emit("sonido://lyrics", &resolved);
     });
 }
 
@@ -147,7 +149,7 @@ async fn fetch_lyrics(
     if let Ok(mut guard) = state.current_lyrics.lock() {
         *guard = Some(resolved.clone());
     }
-    let _ = app.emit("echo://lyrics", &resolved);
+    let _ = app.emit("sonido://lyrics", &resolved);
     Ok(resolved)
 }
 
@@ -173,7 +175,7 @@ async fn set_lyrics_config(
         *guard = config.clone();
     }
     apply_lyrics_window(&app, &config)?;
-    let _ = app.emit("echo://lyrics-config", &config);
+    let _ = app.emit("sonido://lyrics-config", &config);
     Ok(config)
 }
 
@@ -219,6 +221,65 @@ fn get_monitors(app: AppHandle) -> Vec<MonitorInfo> {
 #[tauri::command]
 fn get_audio_devices(state: State<'_, AppState>) -> Vec<AudioDeviceInfo> {
     state.engine.list_output_devices()
+}
+
+fn persist_eq_config(path: &PathBuf, config: &EqConfig) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(config) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+#[tauri::command]
+fn get_eq_state(state: State<'_, AppState>) -> EqStateResponse {
+    state.engine.get_eq_state()
+}
+
+#[tauri::command]
+fn set_eq_config(state: State<'_, AppState>, config: EqConfig) -> EqStateResponse {
+    let res = state.engine.set_eq_config(config);
+    persist_eq_config(&state.eq_config_path, &res.config);
+    res
+}
+
+#[tauri::command]
+fn select_eq_preset(state: State<'_, AppState>, preset: String) -> EqStateResponse {
+    let current = state.engine.get_eq_state().config;
+    let mut next = EqConfig::from_preset(&preset);
+    next.enabled = current.enabled;
+    next.auto_preamp = current.auto_preamp;
+    let res = state.engine.set_eq_config(next);
+    persist_eq_config(&state.eq_config_path, &res.config);
+    res
+}
+
+#[tauri::command]
+fn import_autoeq_file(state: State<'_, AppState>, path: String) -> Result<EqStateResponse, String> {
+    let pb = PathBuf::from(&path);
+    let content = std::fs::read_to_string(&pb)
+        .map_err(|e| format!("Failed to read AutoEQ file '{path}': {e}"))?;
+    let name = pb
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string());
+    let cfg = parse_autoeq_text(name, &content)?;
+    let res = state.engine.set_eq_config(cfg);
+    persist_eq_config(&state.eq_config_path, &res.config);
+    Ok(res)
+}
+
+#[tauri::command]
+fn import_autoeq_text(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    text: String,
+) -> Result<EqStateResponse, String> {
+    let cfg = parse_autoeq_text(name, &text)?;
+    let res = state.engine.set_eq_config(cfg);
+    persist_eq_config(&state.eq_config_path, &res.config);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -429,7 +490,7 @@ fn clear_audio_cache(state: State<'_, AppState>) -> Result<ResolverStatus, Strin
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(
-        AudioEngine::new().expect("Failed to initialize Echo Rust audio engine"),
+        AudioEngine::new().expect("Failed to initialize Sonido Rust audio engine"),
     );
     engine.spawn_device_watchdog();
     let media = Arc::new(SystemMediaManager::new());
@@ -446,9 +507,16 @@ pub fn run() {
             let app_data = app
                 .path()
                 .app_local_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("Echo"));
+                .unwrap_or_else(|_| std::env::temp_dir().join("Sonido"));
             let cache_dir = app_data.join("cache").join("audio");
             let lyrics_cache_dir = app_data.join("cache").join("lyrics");
+            let eq_config_path = app_data.join("eq_config.json");
+
+            if let Ok(raw) = std::fs::read_to_string(&eq_config_path) {
+                if let Ok(saved_eq) = serde_json::from_str::<EqConfig>(&raw) {
+                    let _ = engine.set_eq_config(saved_eq);
+                }
+            }
 
             app.manage(AppState {
                 engine,
@@ -461,6 +529,7 @@ pub fn run() {
                 current_lyrics: Arc::new(Mutex::new(None)),
                 glow_config: Arc::new(Mutex::new(GlowConfig::default())),
                 lyrics_config: Arc::new(Mutex::new(LyricsConfig::default())),
+                eq_config_path,
             });
 
             // Re-assert topmost z-order while glow-overlay is active so clicking the
@@ -513,6 +582,11 @@ pub fn run() {
             get_monitors,
             get_audio_devices,
             set_audio_device,
+            get_eq_state,
+            set_eq_config,
+            select_eq_preset,
+            import_autoeq_file,
+            import_autoeq_text,
             scan_files,
             scan_folder,
             search_songs,
@@ -530,7 +604,7 @@ pub fn run() {
             clear_audio_cache,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Echo");
+        .expect("error while running Sonido");
 }
 
 #[cfg(test)]
@@ -552,7 +626,7 @@ mod live_e2e_tests {
             .unwrap();
 
         let mut cache_dir = std::env::temp_dir();
-        cache_dir.push("echo_live_e2e_cache");
+        cache_dir.push("sonido_live_e2e_cache");
         let _ = std::fs::remove_dir_all(&cache_dir);
         let cache = Arc::new(AudioCacheManager::new(cache_dir.clone()));
 

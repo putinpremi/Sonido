@@ -97,9 +97,9 @@ pub fn scan_audio_folder(dir: &Path) -> Vec<TrackInfo> {
 
 pub fn demo_track_info() -> TrackInfo {
     TrackInfo {
-        id: String::from("__echo_demo_synth__"),
-        path: String::from("__echo_demo_synth__"),
-        title: String::from("Echo Synth Pulse (Demo)"),
+        id: String::from("__sonido_demo_synth__"),
+        path: String::from("__sonido_demo_synth__"),
+        title: String::from("Sonido Synth Pulse (Demo)"),
         artist: String::from("Built-in Rust Synthesizer"),
         album: String::from("Phase 1 Verification"),
         duration_ms: 120_000,

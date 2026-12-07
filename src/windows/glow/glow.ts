@@ -385,10 +385,10 @@ async function boot() {
     console.error("glow initial state fetch failed:", err);
   }
 
-  await listen<ColorPalette>("echo://palette", (e) => {
+  await listen<ColorPalette>("sonido://palette", (e) => {
     albumPalette = e.payload;
   });
-  await listen<GlowConfig>("echo://glow-config", (e) => {
+  await listen<GlowConfig>("sonido://glow-config", (e) => {
     config = e.payload;
   });
 }

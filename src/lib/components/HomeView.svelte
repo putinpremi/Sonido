@@ -5,7 +5,7 @@
     queue: TrackInfo[];
     currentTrack: TrackInfo | null;
     isPlaying: boolean;
-    echoLogo: string;
+    sonidoLogo: string;
     paletteHex1: string;
     paletteHex2: string;
     lowEndMode: boolean;
@@ -20,7 +20,7 @@
     queue,
     currentTrack,
     isPlaying,
-    echoLogo,
+    sonidoLogo,
     lowEndMode,
     onPlayTrackIndex,
     onNavigate,
@@ -74,7 +74,7 @@
   <!-- Hero Liquid Glass Card -->
   <div class="hero-glass">
     <div class="hero-content">
-      <span class="hero-badge">ECHO LIQUID GLASS</span>
+      <span class="hero-badge">SONIDO LIQUID GLASS</span>
       <h2>{currentTrack ? currentTrack.title : "Infinite Radio"}</h2>
       <p>
         {#if currentTrack}
@@ -111,8 +111,8 @@
 
     <div class="hero-art-wrap">
       <img
-        src={currentTrack?.coverUrl || echoLogo}
-        alt={currentTrack?.title || "Echo"}
+        src={currentTrack?.coverUrl || sonidoLogo}
+        alt={currentTrack?.title || "Sonido"}
         class="hero-art"
       />
     </div>
@@ -205,7 +205,7 @@
             class:active={currentTrack?.id === item.id}
             onclick={() => onPlayTrackIndex(idx)}
           >
-            <img src={item.coverUrl || echoLogo} alt={item.title} />
+            <img src={item.coverUrl || sonidoLogo} alt={item.title} />
             <div class="pick-meta">
               <strong>{item.title}</strong>
               <span>{item.artist}</span>

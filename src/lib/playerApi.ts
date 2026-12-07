@@ -4,6 +4,8 @@ import type {
   AudioDeviceInfo,
   AudioFrame,
   ColorPalette,
+  EqConfig,
+  EqStateResponse,
   GlowConfig,
   LyricsConfig,
   LyricsTrack,
@@ -133,4 +135,34 @@ export function getLyricsConfig(): Promise<LyricsConfig> {
 
 export function setLyricsConfig(config: LyricsConfig): Promise<LyricsConfig> {
   return invoke<LyricsConfig>("set_lyrics_config", { config });
+}
+
+export function getEqState(): Promise<EqStateResponse> {
+  return invoke<EqStateResponse>("get_eq_state");
+}
+
+export function setEqConfig(config: EqConfig): Promise<EqStateResponse> {
+  return invoke<EqStateResponse>("set_eq_config", { config });
+}
+
+export function selectEqPreset(preset: string): Promise<EqStateResponse> {
+  return invoke<EqStateResponse>("select_eq_preset", { preset });
+}
+
+export async function pickAndImportAutoeqFile(): Promise<EqStateResponse | null> {
+  const selected = await open({
+    multiple: false,
+    filters: [
+      {
+        name: "AutoEQ / EqualizerAPO Profile",
+        extensions: ["txt"],
+      },
+    ],
+  });
+  if (!selected || Array.isArray(selected)) return null;
+  return invoke<EqStateResponse>("import_autoeq_file", { path: selected });
+}
+
+export function importAutoeqText(text: string, name?: string): Promise<EqStateResponse> {
+  return invoke<EqStateResponse>("import_autoeq_text", { text, name: name ?? null });
 }

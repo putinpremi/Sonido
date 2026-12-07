@@ -1,8 +1,8 @@
 <div align="center">
 
-# Echo
+# Sonido
 
-**A native Rust + Tauri v2 + Svelte desktop music player with an Apple Liquid Glass UI, real-time FFT ambient edge glow, multi-provider word-synced lyrics, and Cinema Stage.**
+**A native Rust + Tauri v2 + Svelte desktop music player with an Apple Liquid Glass UI, real-time FFT ambient edge glow, 64-bit parametric AutoEQ DSP, multi-provider word-synced lyrics, and Cinema Stage.**
 
 [![Status](https://img.shields.io/badge/Status-Beta%20%2F%20Under%20Development-yellow?style=flat-square)](#)
 [![PRs Closed](https://img.shields.io/badge/Pull%20Requests-Closed%20During%20Beta-red?style=flat-square)](#)
@@ -14,11 +14,15 @@
 
 ---
 
+> **Project Renamed: Echo → Sonido**
+>
+> **Echo** was the old name of this project — the new name going forward is **Sonido**. Most old `Echo` references across the codebase and UI have been removed; if you spot any remaining old references, please report them in **Issues**.
+
 > **Beta Notice — Pull Requests Closed**
 >
-> Echo is currently in **beta** and under active development. Features, internal APIs, and the UI are evolving rapidly — **please do not open any Pull Requests while the project is in Beta**.
+> Sonido is currently in **beta** and under active development. Features, internal APIs, and the UI are evolving rapidly — **please do not open any Pull Requests while the project is in Beta**.
 >
-> **Architecture:** Echo will **continue on Rust + Tauri v2 + Svelte 5 (TypeScript)**. All audio decoding, real-time FFT analysis, HTTP range streaming, caching, and lyrics synchronization run natively in **Rust**, powering the frosted **Apple Liquid Glass** Svelte desktop interface.
+> **Architecture:** Sonido will **continue on Rust + Tauri v2 + Svelte 5 (TypeScript)**. All audio decoding, 64-bit biquad EQ DSP, real-time FFT analysis, HTTP range streaming, caching, and lyrics synchronization run natively in **Rust**, powering the frosted **Apple Liquid Glass** Svelte desktop interface.
 
 ---
 
@@ -63,8 +67,8 @@
 
 ## Roadmap
 
+- [x] **Real-Time AutoEQ & Parametric DSP** — 64-bit Rust biquad PEQ/shelf filters, auto headroom preamp, 10-band rack, target presets, and EqualizerAPO/AutoEQ `.txt` import.
 - [ ] **Lossless Audio Streaming Integration** — Add true lossless stream resolution alongside honest bitrate/codec telemetry.
-- [ ] **Real-Time AutoEQ & 10-Band Parametric DSP** — Wire active biquad PEQ/graphic filters, preamp gain, and headphone target profiles directly into the Rust audio DSP pipeline.
 - [ ] **Persistent Playlists & Local Library Database** — Saved playlists, liked songs, listening history, and fast SQLite library indexing.
 - [ ] **Shortcuts & Signed Release Installers** — Customizable global/in-app keyboard shortcuts and signed installers across Windows (`MSI` / `NSIS`), macOS, and Linux.
 
@@ -73,7 +77,7 @@
 ## Project Structure
 
 ```text
-Echo/
+Sonido/
 ├── .github/workflows/
 │   └── release.yml               # Automated Windows .exe build & GitHub Release workflow
 ├── index.html                    # Main player window entry
@@ -105,6 +109,7 @@ Echo/
         ├── media_controls.rs     # OS media key integration (souvlaki)
         ├── metadata.rs           # Local file/folder scanning & tag parsing (lofty)
         ├── audio/
+        │   ├── dsp.rs            # 64-bit Rust biquad EQ DSP & AutoEQ .txt parser
         │   ├── engine.rs         # Symphonia decoder + codec quality telemetry + cpal output
         │   └── fft.rs            # 1024-pt Hann FFT & beat/band analyzer
         ├── sources/
@@ -133,7 +138,7 @@ Echo/
 # 1. Install frontend dependencies
 npm install
 
-# 2. Launch Echo in development mode
+# 2. Launch Sonido in development mode
 npm run tauri dev
 ```
 
@@ -154,8 +159,6 @@ Pushing to `main` (or pushing a `v*` tag) also triggers [release.yml](.github/wo
 
 ---
 
----
-
 <div align="center">
 
 ## 🎖️ Special Thanks
@@ -164,8 +167,8 @@ Pushing to `main` (or pushing a `v*` tag) also triggers [release.yml](.github/wo
 
 **UI & Feature Auditor**
 
-*Theogshinigami — UI/UX critic, feature shaper, and the reason Echo looks and feels as good as it does.*
-*The backbone of Echo's visual quality.*
+*Theogshinigami — UI/UX critic, feature shaper, and the reason Sonido looks and feels as good as it does.*
+*The backbone of Sonido's visual quality.*
 
 [![theogshinigami](https://img.shields.io/badge/UI%20%26%20Feature%20Auditor-theogshinigami-blueviolet?style=for-the-badge&logo=github)](https://github.com/theogshinigami)
 

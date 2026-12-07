@@ -27,7 +27,7 @@ desktop.ini
 .idea/
 
 # Local runtime cache / database
-.echo-cache/
+.sonido-cache/
 *.db
 *.db-shm
 *.db-wal

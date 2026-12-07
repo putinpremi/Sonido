@@ -146,7 +146,7 @@ pub fn apply_glow_window(app: &AppHandle, config: &GlowConfig) -> Result<(), Str
         if !same_size {
             let _ = existing.set_size(Size::Physical(overlay_size));
         }
-        let _ = app.emit_to(GLOW_WINDOW_LABEL, "echo://glow-config", config);
+        let _ = app.emit_to(GLOW_WINDOW_LABEL, "sonido://glow-config", config);
         reassert_glow_topmost(app);
         return Ok(());
     }
@@ -156,7 +156,7 @@ pub fn apply_glow_window(app: &AppHandle, config: &GlowConfig) -> Result<(), Str
         GLOW_WINDOW_LABEL,
         WebviewUrl::App("glow.html".into()),
     )
-    .title("Echo Edge Glow")
+    .title("Sonido Edge Glow")
     .transparent(true)
     .decorations(false)
     .always_on_top(true)
@@ -308,7 +308,7 @@ pub fn reassert_glow_topmost(app: &AppHandle) {
             return;
         };
         #[cfg(target_os = "windows")]
-        let promoted = win_zorder::ensure_above_taskbar("Echo Edge Glow");
+        let promoted = win_zorder::ensure_above_taskbar("Sonido Edge Glow");
         #[cfg(not(target_os = "windows"))]
         let promoted = false;
 

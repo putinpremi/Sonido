@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-  import echoLogo from "./assets/echo-logo.jpg";
+  import sonidoLogo from "./assets/sonido-logo.jpg";
   import AutoEqSettingsView from "./lib/components/AutoEqSettingsView.svelte";
   import HomeView from "./lib/components/HomeView.svelte";
   import NowPlayingView from "./lib/components/NowPlayingView.svelte";
@@ -14,11 +14,14 @@
     getAudioDevices,
     getCurrentLyrics,
     getCurrentPalette,
+    getEqState,
     getGlowConfig,
     getLyricsConfig,
     getMonitors,
     getPlaybackState,
     getResolverStatus,
+    importAutoeqText,
+    pickAndImportAutoeqFile,
     pickAudioFiles,
     pickAudioFolder,
     playDemo,
@@ -27,7 +30,9 @@
     scanFiles,
     searchSongs,
     seekTo,
+    selectEqPreset,
     setAudioDevice,
+    setEqConfig,
     setGlowConfig,
     setLyricsConfig,
     setPlaying,
@@ -41,6 +46,8 @@
     AudioDeviceInfo,
     AudioFrame,
     ColorPalette,
+    EqConfig,
+    EqStateResponse,
     GlowConfig,
     LyricsConfig,
     LyricsTrack,
@@ -51,8 +58,8 @@
 
   type NavTab = "home" | "discover" | "stage" | "queue" | "lyrics" | "settings";
 
-  const storedTheme = typeof localStorage !== "undefined" ? localStorage.getItem("echo_theme_mode") : null;
-  const storedLowEnd = typeof localStorage !== "undefined" ? localStorage.getItem("echo_low_end_mode") : null;
+  const storedTheme = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_theme_mode") : null;
+  const storedLowEnd = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_low_end_mode") : null;
 
   let themeMode = $state<"dark" | "light">(storedTheme === "light" ? "light" : "dark");
   let lowEndMode = $state<boolean>(storedLowEnd === "true");
@@ -115,6 +122,27 @@
   });
   let lyrics = $state<LyricsTrack | null>(null);
   let isLoadingLyrics = $state(false);
+  let eqState = $state<EqStateResponse>({
+    config: {
+      enabled: true,
+      preset: "flat",
+      preampDb: 0,
+      autoPreamp: true,
+      bassShelfDb: 0,
+      tiltDb: 0,
+      profileName: "Flat Reference (Apple Pure)",
+      bands: [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].map((freqHz) => ({
+        enabled: true,
+        filterType: "peaking",
+        freqHz,
+        gainDb: 0,
+        q: 1.41,
+      })),
+    },
+    effectivePreampDb: 0,
+    curveFreqsHz: [],
+    curveGainsDb: [],
+  });
   let smoothPosMs = $state(0);
   let lastFramePosMs = 0;
   let lastFramePerf = 0;
@@ -151,7 +179,7 @@
   $effect(() => {
     document.documentElement.dataset.theme = themeMode;
     try {
-      localStorage.setItem("echo_theme_mode", themeMode);
+      localStorage.setItem("sonido_theme_mode", themeMode);
     } catch {
       // ignore storage errors
     }
@@ -160,7 +188,7 @@
   $effect(() => {
     document.documentElement.dataset.lowEnd = lowEndMode ? "true" : "false";
     try {
-      localStorage.setItem("echo_low_end_mode", lowEndMode ? "true" : "false");
+      localStorage.setItem("sonido_low_end_mode", lowEndMode ? "true" : "false");
     } catch {
       // ignore storage errors
     }
@@ -524,6 +552,35 @@
     }
   }
 
+  async function handleUpdateEqConfig(nextConfig: EqConfig) {
+    try {
+      eqState = await setEqConfig(nextConfig);
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleSelectEqPreset(preset: string) {
+    try {
+      eqState = await selectEqPreset(preset);
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleImportAutoeqFile() {
+    try {
+      const res = await pickAndImportAutoeqFile();
+      if (res) eqState = res;
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleImportAutoeqText(text: string, name?: string) {
+    eqState = await importAutoeqText(text, name);
+  }
+
   function tickLyricsClock() {
     if (isPlaying && !isSeeking) {
       smoothPosMs = lastFramePosMs + Math.min(250, Math.max(0, performance.now() - lastFramePerf));
@@ -618,15 +675,18 @@
     getCurrentPalette().then((p) => {
       if (!disposed) palette = p;
     }).catch(() => {});
+    getEqState().then((eq) => {
+      if (!disposed) eqState = eq;
+    }).catch(() => {});
 
-    const unlistenPalettePromise = listen<ColorPalette>("echo://palette", (event) => {
+    const unlistenPalettePromise = listen<ColorPalette>("sonido://palette", (event) => {
       palette = event.payload;
     });
-    const unlistenLyricsPromise = listen<LyricsTrack>("echo://lyrics", (event) => {
+    const unlistenLyricsPromise = listen<LyricsTrack>("sonido://lyrics", (event) => {
       lyrics = event.payload;
       lastScrolledLine = -1;
     });
-    const unlistenLyricsCfgPromise = listen<LyricsConfig>("echo://lyrics-config", (event) => {
+    const unlistenLyricsCfgPromise = listen<LyricsConfig>("sonido://lyrics-config", (event) => {
       lyricsConfig = event.payload;
     });
 
@@ -652,7 +712,7 @@
       }
     }, 500);
 
-    const unlistenPromise = listen<string>("echo://media-key", async (event) => {
+    const unlistenPromise = listen<string>("sonido://media-key", async (event) => {
       const action = event.payload;
       if (action === "play") {
         if (isStopped || !currentTrack) await handleTogglePlay();
@@ -757,7 +817,7 @@
       theme={cinemaTheme}
       {lyrics}
       track={currentTrack}
-      coverUrl={coverFor(currentTrack) ?? echoLogo}
+      coverUrl={coverFor(currentTrack) ?? sonidoLogo}
       {palette}
       posMs={smoothPosMs}
       offsetMs={lyricsConfig.offsetMs}
@@ -786,7 +846,7 @@
   {#if !lowEndMode}
     <div
       class="ambient-backdrop"
-      style={`background-image: url('${currentTrack?.coverUrl || echoLogo}');`}
+      style={`background-image: url('${currentTrack?.coverUrl || sonidoLogo}');`}
       aria-hidden="true"
     ></div>
   {/if}
@@ -794,12 +854,12 @@
   <header class="topbar">
     <button type="button" class="brand" onclick={() => { activeTab = "home"; closePopovers(); }}>
       <img
-        src={echoLogo}
-        alt="Echo logo"
+        src={sonidoLogo}
+        alt="Sonido logo"
         class="brand-logo"
         style={lowEndMode ? "" : `transform: scale(${1 + beat * 0.08})`}
       />
-      <span>ECHO</span>
+      <span>SONIDO</span>
     </button>
 
     <form class="search-form" onsubmit={handleSearchSubmit}>
@@ -848,7 +908,7 @@
         {#if showGlowMenu}
           <div class="popover glow-popover">
             <div class="pop-row">
-              <strong>Echo Edge Glow</strong>
+              <strong>Sonido Edge Glow</strong>
               <button
                 type="button"
                 class="mini-switch"
@@ -965,7 +1025,7 @@
         {#if showLyricsMenu}
           <div class="popover glow-popover">
             <div class="pop-row">
-              <strong>Echo Floating Lyrics</strong>
+              <strong>Sonido Floating Lyrics</strong>
               <button type="button" class="mini-switch" class:on={lyricsConfig.enabled} onclick={() => updateLyricsConfig({ enabled: !lyricsConfig.enabled })}>
                 {lyricsConfig.enabled ? "ON" : "OFF"}
               </button>
@@ -1145,7 +1205,7 @@
           {queue}
           {currentTrack}
           {isPlaying}
-          {echoLogo}
+          {sonidoLogo}
           paletteHex1={palette.hexes[0] ?? "#f5f5f7"}
           paletteHex2={palette.hexes[1] ?? "#d1d1d6"}
           {lowEndMode}
@@ -1172,9 +1232,9 @@
             <div class="discover-empty">Searching music catalog...</div>
           {:else if searchResults.length === 0}
             <div class="discover-empty">
-              <img src={echoLogo} alt="Echo" class="hero-logo" />
+              <img src={sonidoLogo} alt="Sonido" class="hero-logo" />
               <h3>Play Any Song On Demand</h3>
-              <p>Type any song or artist in the search bar at the top. Echo pulls ad-free audio and caches replays locally.</p>
+              <p>Type any song or artist in the search bar at the top. Sonido pulls ad-free audio and caches replays locally.</p>
             </div>
           {:else}
             <ul class="search-results">
@@ -1182,12 +1242,12 @@
                 <li class="result-row">
                   <img
                     class="result-art"
-                    src={coverFor(track) ?? echoLogo}
+                    src={coverFor(track) ?? sonidoLogo}
                     alt={track.title}
                     referrerpolicy="no-referrer"
                     onerror={(e) => {
                       const img = e.currentTarget as HTMLImageElement;
-                      if (img.src !== echoLogo) img.src = echoLogo;
+                      if (img.src !== sonidoLogo) img.src = sonidoLogo;
                     }}
                   />
                   <div class="result-info">
@@ -1212,8 +1272,8 @@
       {:else if activeTab === "stage"}
         <NowPlayingView
           {currentTrack}
-          coverUrl={coverFor(currentTrack) ?? echoLogo}
-          {echoLogo}
+          coverUrl={coverFor(currentTrack) ?? sonidoLogo}
+          {sonidoLogo}
           {palette}
           {isPlaying}
           {isBuffering}
@@ -1244,7 +1304,7 @@
           {queue}
           {currentTrack}
           {isPlaying}
-          {echoLogo}
+          {sonidoLogo}
           {palette}
           onPlayIndex={playQueueIndex}
           onAddFiles={handleAddFiles}
@@ -1382,11 +1442,16 @@
           {audioDevices}
           {preferredDevice}
           {resolverStatus}
+          {eqState}
           onSetTheme={(m) => (themeMode = m)}
           onSetLowEnd={(v) => (lowEndMode = v)}
           onSelectAudioDevice={selectAudioDevice}
           onRefreshDevices={refreshAudioDevices}
           onClearCache={handleClearCache}
+          onUpdateEqConfig={handleUpdateEqConfig}
+          onSelectEqPreset={handleSelectEqPreset}
+          onImportAutoeqFile={handleImportAutoeqFile}
+          onImportAutoeqText={handleImportAutoeqText}
           {formatBytes}
         />
       {/if}
@@ -1419,12 +1484,12 @@
       >
         <img
           class="mini-art"
-          src={coverFor(currentTrack) ?? echoLogo}
+          src={coverFor(currentTrack) ?? sonidoLogo}
           alt=""
           referrerpolicy="no-referrer"
           onerror={(e) => {
             const img = e.currentTarget as HTMLImageElement;
-            if (img.src !== echoLogo) img.src = echoLogo;
+            if (img.src !== sonidoLogo) img.src = sonidoLogo;
           }}
         />
         <div class="mini-meta">

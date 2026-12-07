@@ -345,14 +345,14 @@ pub async fn resolve_lyrics_for_track(
 
 fn demo_synced_lyrics(track: &TrackInfo) -> LyricsTrack {
     let lrc = "\
-[00:00.20] <00:00.20> Echo <00:00.85> Ambient <00:01.60> Engine <00:02.45> Online\n\
+[00:00.20] <00:00.20> Sonido <00:00.85> Ambient <00:01.60> Engine <00:02.45> Online\n\
 [00:03.60] <00:03.60> Native <00:04.30> Rust <00:05.00> DSP <00:05.85> & <00:06.25> 60Hz <00:07.10> FFT\n\
 [00:08.10] <00:08.10> Zero <00:08.85> ads <00:09.60> pure <00:10.40> studio <00:11.35> sound\n\
 [00:12.40] <00:12.40> Search <00:13.20> any <00:13.95> song <00:14.70> for <00:15.30> live <00:16.05> synced <00:16.90> lyrics\n\
 [00:18.10] <00:18.10> Word <00:18.85> by <00:19.45> word <00:20.20> pulse <00:21.10> locked <00:21.95> to <00:22.65> the <00:23.25> beat\n\
 [00:24.30] <00:24.30> Edge <00:25.10> Glow <00:25.85> active <00:26.80> across <00:27.60> every <00:28.45> edge\n";
 
-    parse_lrc(lrc, &track.id, "Echo Demo", track.duration_ms.max(30_000))
+    parse_lrc(lrc, &track.id, "Sonido Demo", track.duration_ms.max(30_000))
 }
 
 fn load_sidecar_lrc(audio_path: &Path, track_id: &str, duration_ms: u64) -> Option<LyricsTrack> {
@@ -2205,7 +2205,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let client = reqwest::Client::new();
-            let cache_dir = std::env::temp_dir().join("echo_live_lyrics_test_cache");
+            let cache_dir = std::env::temp_dir().join("sonido_live_lyrics_test_cache");
             let cache = LyricsCacheManager::new(cache_dir.clone());
 
             let samples = [

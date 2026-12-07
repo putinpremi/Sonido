@@ -1,12 +1,12 @@
 [package]
-name = "echo"
+name = "sonido"
 version = "0.1.0"
-description = "Echo — Native Rust + Tauri music player with ambient visuals & synced lyrics"
-authors = ["Echo"]
+description = "Sonido — Native Rust + Tauri music player with ambient visuals & synced lyrics"
+authors = ["Sonido"]
 edition = "2021"
 
 [lib]
-name = "echo_lib"
+name = "sonido_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

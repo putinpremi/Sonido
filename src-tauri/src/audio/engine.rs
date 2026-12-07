@@ -25,6 +25,9 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 use tauri::ipc::Channel;
 
+use crate::audio::dsp::{
+    build_eq_state_response, EqConfig, EqProcessor, EqRuntimeParams, EqStateResponse,
+};
 use crate::audio::fft::FftAnalyzer;
 use crate::models::{AudioDeviceInfo, AudioFrame, PlaybackSnapshot, TrackInfo};
 
@@ -74,6 +77,7 @@ pub struct SharedAudioState {
     pub stream_broken: AtomicBool,
     pub active_device_name: Mutex<String>,
     pub preferred_device_name: Mutex<Option<String>>,
+    pub eq_config: Mutex<EqConfig>,
 }
 
 impl SharedAudioState {
@@ -110,6 +114,8 @@ struct OutputPipe {
     active_cons: HeapCons<f32>,
     swap_cons: HeapCons<HeapCons<f32>>,
     fft_prod: HeapProd<f32>,
+    dsp: EqProcessor,
+    eq_swap_cons: HeapCons<EqRuntimeParams>,
 }
 
 pub struct AudioEngine {
@@ -119,6 +125,7 @@ pub struct AudioEngine {
     glow_channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
     lyrics_channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
     pipe: Arc<Mutex<OutputPipe>>,
+    eq_swap_prod: Mutex<HeapProd<EqRuntimeParams>>,
     stream: Mutex<Option<Stream>>,
 }
 
@@ -155,6 +162,7 @@ impl AudioEngine {
             stream_broken: AtomicBool::new(false),
             active_device_name: Mutex::new(device_name),
             preferred_device_name: Mutex::new(None),
+            eq_config: Mutex::new(EqConfig::default()),
         });
 
         let swap_rb = HeapRb::<HeapCons<f32>>::new(8);
@@ -163,6 +171,10 @@ impl AudioEngine {
         let fft_rb = HeapRb::<f32>::new(FFT_RING_SAMPLES);
         let (fft_prod, fft_cons) = fft_rb.split();
 
+        let eq_rb = HeapRb::<EqRuntimeParams>::new(64);
+        let (eq_swap_prod, eq_swap_cons) = eq_rb.split();
+        let initial_eq = EqRuntimeParams::from_config(&EqConfig::default(), sample_rate);
+
         let initial_rb = HeapRb::<f32>::new(sample_rate as usize * 2 * RING_SECONDS);
         let (_init_prod, init_cons) = initial_rb.split();
 
@@ -170,6 +182,8 @@ impl AudioEngine {
             active_cons: init_cons,
             swap_cons,
             fft_prod,
+            dsp: EqProcessor::new(initial_eq),
+            eq_swap_cons,
         }));
 
         let stream = open_cpal_stream(&device, Arc::clone(&shared), Arc::clone(&pipe))?;
@@ -177,7 +191,7 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
         let decoder_shared = Arc::clone(&shared);
         thread::Builder::new()
-            .name(String::from("echo-audio-decoder"))
+            .name(String::from("sonido-audio-decoder"))
             .spawn(move || decoder_thread_loop(cmd_rx, decoder_shared, swap_prod, sample_rate))
             .map_err(|e| format!("Failed to spawn decoder thread: {e}"))?;
 
@@ -189,7 +203,7 @@ impl AudioEngine {
         let fft_glow_slot = Arc::clone(&glow_channel_slot);
         let fft_lyrics_slot = Arc::clone(&lyrics_channel_slot);
         thread::Builder::new()
-            .name(String::from("echo-fft-broadcaster"))
+            .name(String::from("sonido-fft-broadcaster"))
             .spawn(move || {
                 fft_broadcaster_loop(
                     fft_cons,
@@ -208,6 +222,7 @@ impl AudioEngine {
             glow_channel_slot,
             lyrics_channel_slot,
             pipe,
+            eq_swap_prod: Mutex::new(eq_swap_prod),
             stream: Mutex::new(Some(stream)),
         };
 
@@ -217,7 +232,7 @@ impl AudioEngine {
     pub fn spawn_device_watchdog(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         thread::Builder::new()
-            .name(String::from("echo-audio-watchdog"))
+            .name(String::from("sonido-audio-watchdog"))
             .spawn(move || loop {
                 thread::sleep(Duration::from_millis(1500));
                 let broken = engine.shared.stream_broken.load(Ordering::Relaxed);
@@ -453,6 +468,30 @@ impl AudioEngine {
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.shared.snapshot()
     }
+
+    pub fn get_eq_state(&self) -> EqStateResponse {
+        let cfg = self
+            .shared
+            .eq_config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let sr = self.shared.sample_rate.load(Ordering::Relaxed).max(8000);
+        build_eq_state_response(&cfg, sr)
+    }
+
+    pub fn set_eq_config(&self, config: EqConfig) -> EqStateResponse {
+        let norm = config.normalized();
+        if let Ok(mut guard) = self.shared.eq_config.lock() {
+            *guard = norm.clone();
+        }
+        let sr = self.shared.sample_rate.load(Ordering::Relaxed).max(8000);
+        let runtime = EqRuntimeParams::from_config(&norm, sr);
+        if let Ok(mut prod) = self.eq_swap_prod.lock() {
+            let _ = prod.try_push(runtime);
+        }
+        build_eq_state_response(&norm, sr)
+    }
 }
 
 fn open_cpal_stream(
@@ -469,6 +508,13 @@ fn open_cpal_stream(
     let stream_config: StreamConfig = supported.into();
 
     shared.sample_rate.store(sample_rate, Ordering::Relaxed);
+    if let Ok(cfg_guard) = shared.eq_config.lock() {
+        let runtime = EqRuntimeParams::from_config(&cfg_guard, sample_rate);
+        if let Ok(mut p) = pipe.lock() {
+            p.dsp.apply_params(runtime);
+            p.dsp.reset_states();
+        }
+    }
 
     let stream = match sample_format {
         SampleFormat::F32 => {
@@ -518,6 +564,11 @@ where
 
                 while let Some(new_cons) = p.swap_cons.try_pop() {
                     p.active_cons = new_cons;
+                    p.dsp.reset_states();
+                }
+
+                while let Some(next_eq) = p.eq_swap_cons.try_pop() {
+                    p.dsp.apply_params(next_eq);
                 }
 
                 let playing = shared.is_playing.load(Ordering::Relaxed);
@@ -540,8 +591,9 @@ where
                     match (l, r) {
                         (Some(left), Some(right)) => {
                             frames_consumed += 1;
-                            let sl = (left * volume).clamp(-1.0, 1.0);
-                            let sr = (right * volume).clamp(-1.0, 1.0);
+                            let (eq_l, eq_r) = p.dsp.process_stereo(left, right);
+                            let sl = (eq_l * volume).clamp(-1.0, 1.0);
+                            let sr = (eq_r * volume).clamp(-1.0, 1.0);
 
                             for (ch, out_sample) in frame.iter_mut().enumerate() {
                                 let v = if ch % 2 == 0 { sl } else { sr };
@@ -1194,7 +1246,7 @@ mod tests {
     #[test]
     fn symphonia_decodes_generated_wav_file() {
         let mut wav_path = std::env::temp_dir();
-        wav_path.push("echo_phase1_test_tone.wav");
+        wav_path.push("sonido_phase1_test_tone.wav");
 
         // Write a minimal 0.1s 440Hz mono PCM16 WAV file
         let sample_rate = 44_100_u32;
@@ -1230,7 +1282,7 @@ mod tests {
 
     #[test]
     fn symphonia_probes_m4a_without_eof_seek_when_unseekable() {
-        let test_path = std::env::temp_dir().join("echo_test_blinding.m4a");
+        let test_path = std::env::temp_dir().join("sonido_test_blinding.m4a");
         if !test_path.exists() {
             return;
         }

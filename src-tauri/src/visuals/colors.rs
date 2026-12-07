@@ -20,7 +20,7 @@ pub struct ColorPalette {
 
 impl Default for ColorPalette {
     fn default() -> Self {
-        // Default Echo signature palette (magenta, violet, cyan, indigo)
+        // Default Sonido signature palette (magenta, violet, cyan, indigo)
         let primary = [0.91, 0.36, 1.0];
         let secondary = [0.36, 0.88, 1.0];
         let accent = [0.49, 0.36, 1.0];

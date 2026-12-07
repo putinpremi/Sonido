@@ -28,8 +28,8 @@ impl SystemMediaManager {
         let hwnd: Option<*mut std::ffi::c_void> = None;
 
         let config = PlatformConfig {
-            dbus_name: "echo",
-            display_name: "Echo",
+            dbus_name: "sonido",
+            display_name: "Sonido",
             hwnd,
         };
 
@@ -49,7 +49,7 @@ impl SystemMediaManager {
                     MediaControlEvent::Stop => "stop",
                     _ => return,
                 };
-                let _ = handle.emit("echo://media-key", action);
+                let _ = handle.emit("sonido://media-key", action);
             })
             .is_ok()
         {

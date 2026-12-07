@@ -5,7 +5,7 @@
     queue: TrackInfo[];
     currentTrack: TrackInfo | null;
     isPlaying: boolean;
-    echoLogo: string;
+    sonidoLogo: string;
     palette: ColorPalette;
     onPlayIndex: (index: number) => void;
     onAddFiles: () => void;
@@ -17,7 +17,7 @@
     queue,
     currentTrack,
     isPlaying,
-    echoLogo,
+    sonidoLogo,
     onPlayIndex,
     onAddFiles,
     onAddFolder,
@@ -34,7 +34,7 @@
     return mapped;
   });
 
-  const heroArt = $derived(currentTrack?.coverUrl || queue[0]?.coverUrl || echoLogo);
+  const heroArt = $derived(currentTrack?.coverUrl || queue[0]?.coverUrl || sonidoLogo);
 
   function playShuffle() {
     if (queue.length === 0) {
@@ -55,7 +55,7 @@
 
     <div class="hero-info">
       <span class="hero-tag">PLAYING QUEUE & LOCAL LIBRARY</span>
-      <h1>Echo Session</h1>
+      <h1>Sonido Session</h1>
       <p>
         YouTube Music Streams & Local Files · {queue.length}
         {queue.length === 1 ? "track" : "tracks"}
@@ -120,7 +120,7 @@
         >
           <img
             class="row-thumb"
-            src={entry.song.coverUrl || echoLogo}
+            src={entry.song.coverUrl || sonidoLogo}
             alt={entry.song.title}
           />
           <div class="row-copy">

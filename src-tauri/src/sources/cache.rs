@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn lru_cache_evicts_oldest_entries_when_over_limit() {
         let mut dir = std::env::temp_dir();
-        dir.push("echo_lru_cache_test");
+        dir.push("sonido_lru_cache_test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

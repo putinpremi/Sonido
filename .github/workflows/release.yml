@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build-windows:
-    name: Build Echo (Windows x64)
+    name: Build Sonido (Windows x64)
     runs-on: windows-latest
 
     steps:
@@ -65,10 +65,10 @@ jobs:
 
           if ($env:GITHUB_REF -like "refs/tags/*") {
             $tag = $env:GITHUB_REF_NAME
-            $releaseName = "Echo $tag"
+            $releaseName = "Sonido $tag"
           } else {
             $tag = "v$version-b$env:GITHUB_RUN_NUMBER"
-            $releaseName = "Echo v$version (Build #$env:GITHUB_RUN_NUMBER)"
+            $releaseName = "Sonido v$version (Build #$env:GITHUB_RUN_NUMBER)"
           }
 
           $prevTag = git describe --tags --abbrev=0 --exclude="$tag" 2>$null
@@ -85,9 +85,9 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
 
-          $standaloneExe = "src-tauri/target/release/echo.exe"
+          $standaloneExe = "src-tauri/target/release/sonido.exe"
           if (Test-Path $standaloneExe) {
-            Copy-Item $standaloneExe "release-assets/Echo-$tag-portable-x64.exe" -Force
+            Copy-Item $standaloneExe "release-assets/Sonido-$tag-portable-x64.exe" -Force
           }
 
           Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -107,7 +107,7 @@ jobs:
           }
 
           $notes = @(
-            "## Echo Desktop ($tag)"
+            "## Sonido Desktop ($tag)"
             ""
             "Built automatically on Windows x64 from commit ``$shortSha`` (``$env:GITHUB_REF_NAME``)."
             ""
@@ -117,7 +117,7 @@ jobs:
             "### Downloads"
             $assetList
             ""
-            "> **Portable ``.exe``**: Run ``Echo-$tag-portable-x64.exe`` directly with no installation required."
+            "> **Portable ``.exe``**: Run ``Sonido-$tag-portable-x64.exe`` directly with no installation required."
             "> **Installer**: Use the ``*-setup.exe`` or ``*.msi`` package for Start Menu & desktop shortcuts."
           ) -join "`n"
 
@@ -128,7 +128,7 @@ jobs:
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Echo-${{ steps.meta.outputs.tag }}-windows-x64
+          name: Sonido-${{ steps.meta.outputs.tag }}-windows-x64
           path: release-assets/*
           retention-days: 30
 

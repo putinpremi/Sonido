@@ -43,7 +43,7 @@ pub fn apply_lyrics_window(app: &AppHandle, config: &LyricsConfig) -> Result<(),
     if let Some(existing) = app.get_webview_window(LYRICS_WINDOW_LABEL) {
         let _ = existing.set_always_on_top(true);
         let _ = existing.set_ignore_cursor_events(config.click_through);
-        let _ = app.emit_to(LYRICS_WINDOW_LABEL, "echo://lyrics-config", config);
+        let _ = app.emit_to(LYRICS_WINDOW_LABEL, "sonido://lyrics-config", config);
         return Ok(());
     }
 
@@ -71,7 +71,7 @@ pub fn apply_lyrics_window(app: &AppHandle, config: &LyricsConfig) -> Result<(),
         LYRICS_WINDOW_LABEL,
         WebviewUrl::App("lyrics.html".into()),
     )
-    .title("Echo Lyrics Overlay")
+    .title("Sonido Lyrics Overlay")
     .transparent(true)
     .decorations(false)
     .always_on_top(true)
