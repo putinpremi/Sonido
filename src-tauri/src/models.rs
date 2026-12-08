@@ -17,6 +17,50 @@ pub struct TrackInfo {
     pub cached: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProviderStatus {
+    pub connected: bool,
+    pub display_name: Option<String>,
+    pub handle: Option<String>,
+    pub avatar_url: Option<String>,
+    pub playlist_count: usize,
+    pub liked_count: usize,
+    pub last_sync_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsSummary {
+    pub youtube_music: AccountProviderStatus,
+    pub spotify: AccountProviderStatus,
+    pub spotify_client_id: String,
+    pub spotify_redirect_uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub provider: String, // "ytm" | "spotify"
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub cover_url: Option<String>,
+    pub track_count: usize,
+    pub is_liked_songs: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedLibraryPayload {
+    pub accounts: AccountsSummary,
+    pub playlists: Vec<PlaylistSummary>,
+    pub home_picks: Vec<TrackInfo>,
+    #[serde(default)]
+    pub taste_picks: Vec<TrackInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolverStatus {
@@ -24,6 +68,20 @@ pub struct ResolverStatus {
     pub cache_bytes: u64,
     pub cache_files: usize,
     pub cache_limit_bytes: u64,
+    #[serde(default)]
+    pub auto_cache_plays: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedTrackItem {
+    pub key: String,
+    pub track: TrackInfo,
+    pub size_bytes: u64,
+    pub play_count: u32,
+    pub total_listened_ms: u64,
+    pub last_accessed: u64,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +127,8 @@ pub struct AudioDeviceInfo {
 #[serde(rename_all = "camelCase")]
 pub struct LyricWord {
     pub text: String,
+    #[serde(default)]
+    pub romanized: Option<String>,
     pub start_ms: u64,
     pub end_ms: u64,
 }
@@ -79,6 +139,8 @@ pub struct LyricLine {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    #[serde(default)]
+    pub romanized: Option<String>,
     pub words: Vec<LyricWord>,
     pub is_word_synced: bool,
 }

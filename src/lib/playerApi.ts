@@ -4,6 +4,9 @@ import type {
   AudioDeviceInfo,
   AudioFrame,
   ColorPalette,
+  DiscordRpcConfig,
+  DiscordRpcStatus,
+  DownloadedTrackItem,
   EqConfig,
   EqStateResponse,
   GlowConfig,
@@ -12,6 +15,8 @@ import type {
   MonitorInfo,
   PlaybackSnapshot,
   ResolverStatus,
+  SearchSourceMode,
+  SyncedLibraryPayload,
   TrackInfo,
 } from "./types";
 
@@ -49,8 +54,63 @@ export function scanFiles(paths: string[]): Promise<TrackInfo[]> {
   return invoke<TrackInfo[]>("scan_files", { paths });
 }
 
-export function searchSongs(query: string): Promise<TrackInfo[]> {
-  return invoke<TrackInfo[]>("search_songs", { query });
+export function searchSongs(query: string, source?: SearchSourceMode): Promise<TrackInfo[]> {
+  return invoke<TrackInfo[]>("search_songs", { query, source: source ?? null });
+}
+
+export function getAccountsLibrary(): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("get_accounts_library");
+}
+
+export function syncAccountsLibrary(): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("sync_accounts_library");
+}
+
+export function refreshTasteRecommendations(): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("refresh_taste_recommendations");
+}
+
+export function setSpotifyClientId(clientId: string): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("set_spotify_client_id", { clientId });
+}
+
+export function connectSpotifyAccount(clientId?: string): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("connect_spotify_account", { clientId: clientId ?? null });
+}
+
+export function openSpotifyLoginWindow(): Promise<void> {
+  return invoke<void>("open_spotify_login_window");
+}
+
+export function connectSpotifyCookie(cookies: string): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("connect_spotify_cookie", { cookies });
+}
+
+export function disconnectSpotifyAccount(): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("disconnect_spotify_account");
+}
+
+export function importSpotifyLink(url: string): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("import_spotify_link", { url });
+}
+
+export function openYtmLoginWindow(): Promise<void> {
+  return invoke<void>("open_ytm_login_window");
+}
+
+export function connectYtmCookies(cookies: string): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("connect_ytm_cookies", { cookies });
+}
+
+export function disconnectYtmAccount(): Promise<SyncedLibraryPayload> {
+  return invoke<SyncedLibraryPayload>("disconnect_ytm_account");
+}
+
+export function getPlaylistTracks(
+  provider: "ytm" | "spotify",
+  playlistId: string,
+): Promise<TrackInfo[]> {
+  return invoke<TrackInfo[]>("get_playlist_tracks", { provider, playlistId });
 }
 
 export function playTrack(track: TrackInfo): Promise<PlaybackSnapshot> {
@@ -93,8 +153,42 @@ export function getResolverStatus(): Promise<ResolverStatus> {
   return invoke<ResolverStatus>("get_resolver_status");
 }
 
+export function getDownloadedTracks(): Promise<DownloadedTrackItem[]> {
+  return invoke<DownloadedTrackItem[]>("get_downloaded_tracks");
+}
+
+export function downloadTrack(track: TrackInfo): Promise<ResolverStatus> {
+  return invoke<ResolverStatus>("download_track", { track });
+}
+
+export function removeDownloadedTrack(key: string): Promise<ResolverStatus> {
+  return invoke<ResolverStatus>("remove_downloaded_track", { key });
+}
+
+export function setDownloadConfig(
+  maxBytes?: number,
+  autoCachePlays?: number,
+): Promise<ResolverStatus> {
+  return invoke<ResolverStatus>("set_download_config", {
+    maxBytes: maxBytes ?? null,
+    autoCachePlays: autoCachePlays ?? null,
+  });
+}
+
+export function recordTrackListen(track: TrackInfo, listenedMs: number): Promise<boolean> {
+  return invoke<boolean>("record_track_listen", { track, listenedMs });
+}
+
 export function clearAudioCache(): Promise<ResolverStatus> {
   return invoke<ResolverStatus>("clear_audio_cache");
+}
+
+export function getDiscordRpcStatus(): Promise<DiscordRpcStatus> {
+  return invoke<DiscordRpcStatus>("get_discord_rpc_status");
+}
+
+export function setDiscordRpcConfig(config: DiscordRpcConfig): Promise<DiscordRpcStatus> {
+  return invoke<DiscordRpcStatus>("set_discord_rpc_config", { config });
 }
 
 export function getGlowConfig(): Promise<GlowConfig> {

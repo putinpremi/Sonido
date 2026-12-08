@@ -20,12 +20,15 @@
     isFullscreen: boolean;
     showClock: boolean;
     oledDark: boolean;
+    hasRomanized?: boolean;
+    romanizeEnabled?: boolean;
     onThemeChange: (t: CinemaTheme) => void;
     onOffsetDelta: (delta: number) => void;
     onResetOffset: () => void;
     onToggleFullscreen: () => void;
     onToggleClock: () => void;
     onToggleOledDark: () => void;
+    onToggleRomanize?: () => void;
     onExit: () => void;
   }
 
@@ -44,12 +47,15 @@
     isFullscreen,
     showClock,
     oledDark,
+    hasRomanized = false,
+    romanizeEnabled = false,
     onThemeChange,
     onOffsetDelta,
     onResetOffset,
     onToggleFullscreen,
     onToggleClock,
     onToggleOledDark,
+    onToggleRomanize,
     onExit,
   }: Props = $props();
 
@@ -731,6 +737,14 @@
             {showClock ? "ON" : "OFF"}
           </button>
         </div>
+        {#if hasRomanized && onToggleRomanize}
+          <div class="vp-row">
+            <span>Transliteration</span>
+            <button type="button" class="vp-chip" onclick={onToggleRomanize}>
+              {romanizeEnabled ? "Romanized" : "Original"}
+            </button>
+          </div>
+        {/if}
         <div class="vp-row">
           <span>Sync Offset ({offsetMs >= 0 ? `+${offsetMs}` : offsetMs}ms)</span>
           <div class="vp-btns">

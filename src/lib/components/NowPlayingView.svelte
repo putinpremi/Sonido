@@ -118,7 +118,7 @@
             {/if}
           </span>
           {#if currentTrack?.cached}
-            <span class="glass-chip">Cached</span>
+            <span class="glass-chip">Downloaded</span>
           {/if}
         </div>
       </div>

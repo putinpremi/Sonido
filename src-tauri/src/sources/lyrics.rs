@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::models::{LyricLine, LyricWord, LyricsTrack, TrackInfo};
+use crate::sources::translit::{lyrics_need_transliteration, populate_lyrics_transliteration};
 
 const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
@@ -230,7 +231,10 @@ pub async fn resolve_lyrics_for_track(
             },
             _ => None,
         };
-        if let Some(found) = fetched {
+        if let Some(mut found) = fetched {
+            if lyrics_need_transliteration(&found) {
+                populate_lyrics_transliteration(client, &mut found).await;
+            }
             return found;
         }
         let label = match selected.as_str() {
@@ -253,13 +257,19 @@ pub async fn resolve_lyrics_for_track(
     let mut local_fallback: Option<LyricsTrack> = None;
     if track.source == "local" && !track.path.is_empty() {
         let audio_path = PathBuf::from(&track.path);
-        if let Some(sidecar) = load_sidecar_lrc(&audio_path, &track.id, track.duration_ms) {
+        if let Some(mut sidecar) = load_sidecar_lrc(&audio_path, &track.id, track.duration_ms) {
             if sidecar.sync_mode == "word" {
+                if lyrics_need_transliteration(&sidecar) {
+                    populate_lyrics_transliteration(client, &mut sidecar).await;
+                }
                 return sidecar;
             }
             local_fallback = Some(sidecar);
-        } else if let Some(embedded) = load_embedded_lyrics(&audio_path, &track.id, track.duration_ms) {
+        } else if let Some(mut embedded) = load_embedded_lyrics(&audio_path, &track.id, track.duration_ms) {
             if embedded.sync_mode == "word" {
+                if lyrics_need_transliteration(&embedded) {
+                    populate_lyrics_transliteration(client, &mut embedded).await;
+                }
                 return embedded;
             }
             local_fallback = Some(embedded);
@@ -268,11 +278,18 @@ pub async fn resolve_lyrics_for_track(
 
     // 2. Disk cache hit (unless user clicked Refresh)
     if !force_refresh {
-        if let Some(cached) = cache.load_cached(track) {
-            if let Some(ref local) = local_fallback {
+        if let Some(mut cached) = cache.load_cached(track) {
+            if let Some(mut local) = local_fallback.clone() {
                 if sync_rank(&local.sync_mode) > sync_rank(&cached.sync_mode) {
-                    return local.clone();
+                    if lyrics_need_transliteration(&local) {
+                        populate_lyrics_transliteration(client, &mut local).await;
+                    }
+                    return local;
                 }
+            }
+            if lyrics_need_transliteration(&cached) {
+                populate_lyrics_transliteration(client, &mut cached).await;
+                cache.save_cached(track, &cached);
             }
             return cached;
         }
@@ -305,7 +322,7 @@ pub async fn resolve_lyrics_for_track(
     }
 
     // Prefer true word-sync > LRCLIB line-sync > NetEase/LyricsPlus line-sync > plain
-    if let Some(best) = candidates.into_iter().max_by_key(|c| {
+    if let Some(mut best) = candidates.into_iter().max_by_key(|c| {
         let provider_bias = if c.source.contains("Local") || c.source.contains("Embedded") {
             40
         } else if c.source.contains("Apple") && c.sync_mode == "word" {
@@ -323,13 +340,19 @@ pub async fn resolve_lyrics_for_track(
         };
         (sync_rank(&c.sync_mode) as i32) * 100 + provider_bias
     }) {
+        if lyrics_need_transliteration(&best) {
+            populate_lyrics_transliteration(client, &mut best).await;
+        }
         cache.save_cached(track, &best);
         return best;
     }
 
     // 4. YouTube Music plain lyrics fallback (for niche YouTube songs)
     if let Some(video_id) = track.source_id.as_deref() {
-        if let Some(ytm) = fetch_ytm_lyrics(client, track, video_id).await {
+        if let Some(mut ytm) = fetch_ytm_lyrics(client, track, video_id).await {
+            if lyrics_need_transliteration(&ytm) {
+                populate_lyrics_transliteration(client, &mut ytm).await;
+            }
             cache.save_cached(track, &ytm);
             return ytm;
         }
@@ -688,6 +711,7 @@ pub fn parse_apple_ttml(
             start_ms: line_start,
             end_ms,
             text,
+            romanized: None,
             words: final_words,
             is_word_synced: has_words,
         });
@@ -882,6 +906,7 @@ fn parse_lyricsplus_resp(
             start_ms,
             end_ms,
             text,
+            romanized: None,
             words: final_words,
             is_word_synced: has_words,
         });
@@ -955,6 +980,7 @@ fn merge_syllable_pieces(pieces: Vec<(u64, u64, String, bool)>) -> Vec<LyricWord
         if ended_space {
             words.push(LyricWord {
                 text: std::mem::take(&mut acc_text),
+                romanized: None,
                 start_ms: acc_start,
                 end_ms: acc_end.max(acc_start + 80),
             });
@@ -964,6 +990,7 @@ fn merge_syllable_pieces(pieces: Vec<(u64, u64, String, bool)>) -> Vec<LyricWord
     if !acc_text.is_empty() {
         words.push(LyricWord {
             text: acc_text,
+            romanized: None,
             start_ms: acc_start,
             end_ms: acc_end.max(acc_start + 80),
         });
@@ -1257,6 +1284,7 @@ pub fn parse_netease_yrc(raw: &str, track_id: &str, source: &str) -> LyricsTrack
             start_ms: line_start,
             end_ms: line_end,
             text,
+            romanized: None,
             words,
             is_word_synced: true,
         });
@@ -1322,6 +1350,7 @@ pub fn parse_netease_klyric(
             start_ms: line_start,
             end_ms,
             text,
+            romanized: None,
             words,
             is_word_synced: true,
         });
@@ -1799,6 +1828,7 @@ pub fn parse_lrc(raw: &str, track_id: &str, source: &str, track_duration_ms: u64
                     start_ms,
                     end_ms,
                     text: String::from("•••"),
+                    romanized: None,
                     words: Vec::new(),
                     is_word_synced: false,
                 });
@@ -1810,6 +1840,7 @@ pub fn parse_lrc(raw: &str, track_id: &str, source: &str, track_duration_ms: u64
             start_ms,
             end_ms,
             text: plain_text,
+            romanized: None,
             words,
             is_word_synced,
         });
@@ -1887,6 +1918,7 @@ fn parse_enhanced_words(body: &str, line_start: u64, line_end: u64) -> (String, 
                 full_text.push(w.to_string());
                 words.push(LyricWord {
                     text: w.to_string(),
+                    romanized: None,
                     start_ms: start,
                     end_ms: end,
                 });
@@ -1982,6 +2014,7 @@ fn synthesize_word_timings(text: &str, start_ms: u64, end_ms: u64) -> Vec<LyricW
         acc += gw;
         out.push(LyricWord {
             text: token.to_string(),
+            romanized: None,
             start_ms: ws,
             end_ms: we,
         });
@@ -1998,10 +2031,12 @@ pub fn parse_plain_lyrics(raw: &str, track_id: &str, source: &str) -> LyricsTrac
             start_ms: 0,
             end_ms: 0,
             text: text.to_string(),
+            romanized: None,
             words: text
                 .split_whitespace()
                 .map(|w| LyricWord {
                     text: w.to_string(),
+                    romanized: None,
                     start_ms: 0,
                     end_ms: 0,
                 })

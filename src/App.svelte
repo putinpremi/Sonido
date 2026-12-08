@@ -3,42 +3,63 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
   import sonidoLogo from "./assets/sonido-logo.jpg";
-  import AutoEqSettingsView from "./lib/components/AutoEqSettingsView.svelte";
+  import SettingsView from "./lib/components/SettingsView.svelte";
   import HomeView from "./lib/components/HomeView.svelte";
   import NowPlayingView from "./lib/components/NowPlayingView.svelte";
+  import ProviderLogo from "./lib/components/ProviderLogo.svelte";
   import QueueView from "./lib/components/QueueView.svelte";
   import CinemaStage, { type CinemaTheme } from "./lib/components/CinemaStage.svelte";
   import {
     clearAudioCache,
+    connectSpotifyAccount,
+    connectSpotifyCookie,
+    connectYtmCookies,
+    disconnectSpotifyAccount,
+    disconnectYtmAccount,
+    downloadTrack,
     fetchLyrics,
+    getAccountsLibrary,
     getAudioDevices,
     getCurrentLyrics,
     getCurrentPalette,
+    getDiscordRpcStatus,
+    getDownloadedTracks,
     getEqState,
     getGlowConfig,
     getLyricsConfig,
     getMonitors,
     getPlaybackState,
+    getPlaylistTracks,
     getResolverStatus,
     importAutoeqText,
+    importSpotifyLink,
+    openSpotifyLoginWindow,
+    openYtmLoginWindow,
     pickAndImportAutoeqFile,
     pickAudioFiles,
     pickAudioFolder,
     playDemo,
     playTrack,
     prefetchTrack,
+    recordTrackListen,
+    refreshTasteRecommendations,
+    removeDownloadedTrack,
     scanFiles,
     searchSongs,
     seekTo,
     selectEqPreset,
     setAudioDevice,
+    setDiscordRpcConfig,
+    setDownloadConfig,
     setEqConfig,
     setGlowConfig,
     setLyricsConfig,
     setPlaying,
+    setSpotifyClientId,
     setVolume,
     stopPlayback,
     subscribeAudioFrames,
+    syncAccountsLibrary,
     togglePlayPause,
   } from "./lib/playerApi";
   import { findActiveLineIndex, wordSweepProgress } from "./lib/lyricsSync";
@@ -46,13 +67,19 @@
     AudioDeviceInfo,
     AudioFrame,
     ColorPalette,
+    DiscordRpcConfig,
+    DiscordRpcStatus,
+    DownloadedTrackItem,
     EqConfig,
     EqStateResponse,
     GlowConfig,
     LyricsConfig,
     LyricsTrack,
     MonitorInfo,
+    PlaylistSummary,
     ResolverStatus,
+    SearchSourceMode,
+    SyncedLibraryPayload,
     TrackInfo,
   } from "./lib/types";
 
@@ -60,9 +87,11 @@
 
   const storedTheme = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_theme_mode") : null;
   const storedLowEnd = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_low_end_mode") : null;
+  const storedSidebar = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_sidebar_expanded") : null;
 
   let themeMode = $state<"dark" | "light">(storedTheme === "light" ? "light" : "dark");
   let lowEndMode = $state<boolean>(storedLowEnd === "true");
+  let sidebarExpanded = $state<boolean>(storedSidebar === "true");
 
   let queue = $state<TrackInfo[]>([]);
   let searchQuery = $state("");
@@ -75,7 +104,6 @@
   let isPlaying = $state(false);
   let isStopped = $state(false);
   let isBuffering = $state(false);
-  let bufferingLabel = $state("");
   let positionMs = $state(0);
   let durationMs = $state(0);
   let volume = $state(0.8);
@@ -94,7 +122,7 @@
   ] as const;
 
   let resolverStatus = $state<ResolverStatus | null>(null);
-  let showResolverMenu = $state(false);
+  let discordRpcStatus = $state<DiscordRpcStatus | null>(null);
   let showGlowMenu = $state(false);
   let showLyricsMenu = $state(false);
   let showLyricsProviderMenu = $state(false);
@@ -121,7 +149,67 @@
     provider: "auto",
   });
   let lyrics = $state<LyricsTrack | null>(null);
+  let romanizeLyrics = $state(false);
   let isLoadingLyrics = $state(false);
+
+  const hasRomanizedLyrics = $derived.by(() =>
+    Boolean(lyrics?.lines.some((line) => Boolean(line.romanized))),
+  );
+
+  const activeDisplayLyrics = $derived.by<LyricsTrack | null>(() => {
+    if (!lyrics || !romanizeLyrics || !hasRomanizedLyrics) return lyrics;
+    return {
+      ...lyrics,
+      lines: lyrics.lines.map((line) => ({
+        ...line,
+        text: line.romanized ?? line.text,
+        words: line.words.map((word) => ({
+          ...word,
+          text: word.romanized ?? word.text,
+        })),
+      })),
+    };
+  });
+  let searchSource = $state<SearchSourceMode>("all");
+  let isSyncingAccounts = $state(false);
+  let isRefreshingTaste = $state(false);
+  let isConnectingSpotify = $state(false);
+  let librarySourceTab = $state<"queue" | "ytm" | "spotify" | "downloaded">("queue");
+  let downloadedTracks = $state<DownloadedTrackItem[]>([]);
+  let downloadingIds = $state<string[]>([]);
+  let openTrackMenuKey = $state<string | null>(null);
+  let selectedPlaylist = $state<PlaylistSummary | null>(null);
+  let playlistTracks = $state<TrackInfo[]>([]);
+  let isLoadingPlaylist = $state(false);
+  let accountsLibrary = $state<SyncedLibraryPayload>({
+    accounts: {
+      youtubeMusic: {
+        connected: false,
+        displayName: null,
+        handle: null,
+        avatarUrl: null,
+        playlistCount: 0,
+        likedCount: 0,
+        lastSyncMs: null,
+        lastError: null,
+      },
+      spotify: {
+        connected: false,
+        displayName: null,
+        handle: null,
+        avatarUrl: null,
+        playlistCount: 0,
+        likedCount: 0,
+        lastSyncMs: null,
+        lastError: null,
+      },
+      spotifyClientId: "",
+      spotifyRedirectUri: "http://127.0.0.1:43821/callback",
+    },
+    playlists: [],
+    homePicks: [],
+    tastePicks: [],
+  });
   let eqState = $state<EqStateResponse>({
     config: {
       enabled: true,
@@ -175,6 +263,10 @@
   let isSeeking = false;
   let lastEndedCount = 0;
   let playSeq = 0;
+  let listenTrackId: string | null = null;
+  let listenAccumMs = 0;
+  let listenRecorded = false;
+  let listenLastTickPerf = 0;
 
   $effect(() => {
     document.documentElement.dataset.theme = themeMode;
@@ -189,6 +281,14 @@
     document.documentElement.dataset.lowEnd = lowEndMode ? "true" : "false";
     try {
       localStorage.setItem("sonido_low_end_mode", lowEndMode ? "true" : "false");
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  $effect(() => {
+    try {
+      localStorage.setItem("sonido_sidebar_expanded", sidebarExpanded ? "true" : "false");
     } catch {
       // ignore storage errors
     }
@@ -216,8 +316,8 @@
     showGlowMenu = false;
     showLyricsMenu = false;
     showLyricsProviderMenu = false;
-    showResolverMenu = false;
     showAudioMenu = false;
+    openTrackMenuKey = null;
   }
 
   const activeLyricsProviderLabel = $derived.by(
@@ -235,6 +335,31 @@
     return uniqueNew.length > 0 ? firstAddedIndex : queue.findIndex((t) => t.id === tracks[0].id);
   }
 
+  async function refreshDownloadsState() {
+    try {
+      const [status, list] = await Promise.all([getResolverStatus(), getDownloadedTracks()]);
+      resolverStatus = status;
+      downloadedTracks = list;
+      const dlTrackIds = new Set(list.map((d) => d.track.id));
+      const dlKeys = new Set(list.map((d) => d.key));
+      const isDl = (t: TrackInfo) =>
+        t.source === "local" ||
+        t.isDemo ||
+        dlTrackIds.has(t.id) ||
+        (!!t.sourceId && dlKeys.has(t.sourceId));
+      queue = queue.map((t) => (t.source === "local" || t.isDemo ? t : { ...t, cached: isDl(t) }));
+      searchResults = searchResults.map((t) => ({ ...t, cached: isDl(t) }));
+      if (playlistTracks.length > 0) {
+        playlistTracks = playlistTracks.map((t) => ({ ...t, cached: isDl(t) }));
+      }
+      if (currentTrack && currentTrack.source !== "local" && !currentTrack.isDemo) {
+        currentTrack = { ...currentTrack, cached: isDl(currentTrack) };
+      }
+    } catch {
+      // Ignore non-fatal refresh error
+    }
+  }
+
   async function refreshResolverStatus() {
     try {
       resolverStatus = await getResolverStatus();
@@ -248,6 +373,10 @@
     const seq = ++playSeq;
     errorMsg = null;
     const track = queue[idx];
+    listenTrackId = track.id;
+    listenAccumMs = 0;
+    listenRecorded = false;
+    listenLastTickPerf = performance.now();
     currentIndex = idx;
     currentTrack = track;
     isPlaying = false;
@@ -255,7 +384,6 @@
     positionMs = 0;
     durationMs = track.durationMs;
     isBuffering = track.source !== "local" && !track.isDemo && !track.cached;
-    bufferingLabel = isBuffering ? `Pulling ad-free audio for ${track.title}...` : "";
     try {
       const snap = await playTrack(track);
       if (seq !== playSeq) return;
@@ -276,7 +404,6 @@
     } finally {
       if (seq === playSeq) {
         isBuffering = false;
-        bufferingLabel = "";
       }
     }
   }
@@ -292,6 +419,81 @@
     appendTracks([track]);
   }
 
+  function handlePlayNextTrack(track: TrackInfo) {
+    const existingIdx = queue.findIndex((t) => t.id === track.id);
+    if (currentIndex < 0 || queue.length === 0) {
+      appendTracks([track]);
+      return;
+    }
+    if (existingIdx === currentIndex) return;
+    const nextList = [...queue];
+    let targetIdx = currentIndex + 1;
+    if (existingIdx >= 0) {
+      nextList.splice(existingIdx, 1);
+      if (existingIdx < targetIdx) {
+        targetIdx = Math.max(0, targetIdx - 1);
+      }
+    }
+    nextList.splice(targetIdx, 0, track);
+    queue = nextList;
+  }
+
+  async function handleDownloadTrack(track: TrackInfo) {
+    if (track.cached || track.isDemo || track.source === "local") return;
+    if (downloadingIds.includes(track.id)) return;
+    downloadingIds = [...downloadingIds, track.id];
+    try {
+      await downloadTrack(track);
+      await refreshDownloadsState();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      downloadingIds = downloadingIds.filter((id) => id !== track.id);
+    }
+  }
+
+  async function handleDownloadPlaylist(tracks: TrackInfo[]) {
+    for (const t of tracks) {
+      if (!t.cached && !t.isDemo && t.source !== "local") {
+        await handleDownloadTrack(t);
+      }
+    }
+  }
+
+  async function handleRemoveDownloaded(key: string) {
+    try {
+      resolverStatus = await removeDownloadedTrack(key);
+      await refreshDownloadsState();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleSetDownloadConfig(maxBytes?: number, autoCachePlays?: number) {
+    try {
+      resolverStatus = await setDownloadConfig(maxBytes, autoCachePlays);
+      await refreshDownloadsState();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function refreshDiscordRpcStatus() {
+    try {
+      discordRpcStatus = await getDiscordRpcStatus();
+    } catch {
+      // Ignore non-fatal status check
+    }
+  }
+
+  async function handleSetDiscordRpcConfig(config: DiscordRpcConfig) {
+    try {
+      discordRpcStatus = await setDiscordRpcConfig(config);
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
   async function handleSearchSubmit(e?: Event) {
     e?.preventDefault();
     const q = searchQuery.trim();
@@ -301,11 +503,122 @@
     activeTab = "discover";
     closePopovers();
     try {
-      searchResults = await searchSongs(q);
+      const effectiveSource =
+        accountsLibrary.accounts.spotify.connected ? searchSource : "ytm";
+      searchResults = await searchSongs(q, effectiveSource);
     } catch (err) {
       errorMsg = String(err);
     } finally {
       isSearching = false;
+    }
+  }
+
+  async function handleOpenSyncedPlaylist(pl: PlaylistSummary) {
+    librarySourceTab = pl.provider;
+    activeTab = "queue";
+    selectedPlaylist = pl;
+    playlistTracks = [];
+    isLoadingPlaylist = true;
+    errorMsg = null;
+    try {
+      playlistTracks = await getPlaylistTracks(pl.provider, pl.id);
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      isLoadingPlaylist = false;
+    }
+  }
+
+  async function handlePlayPlaylistTracks(tracks: TrackInfo[], shuffle = false) {
+    if (tracks.length === 0) return;
+    let ordered = [...tracks];
+    if (shuffle) {
+      for (let i = ordered.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [ordered[i], ordered[j]] = [ordered[j], ordered[i]];
+      }
+    }
+    const startIdx = appendTracks(ordered);
+    if (startIdx >= 0) {
+      await playQueueIndex(startIdx);
+    }
+  }
+
+  function handleQueuePlaylistTracks(tracks: TrackInfo[]) {
+    appendTracks(tracks);
+    librarySourceTab = "queue";
+  }
+
+  async function handleSyncAccounts() {
+    isSyncingAccounts = true;
+    try {
+      accountsLibrary = await syncAccountsLibrary();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      isSyncingAccounts = false;
+    }
+  }
+
+  async function handleRefreshTaste() {
+    isRefreshingTaste = true;
+    try {
+      accountsLibrary = await refreshTasteRecommendations();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      isRefreshingTaste = false;
+    }
+  }
+
+  async function handleSaveSpotifyClientId(clientId: string) {
+    accountsLibrary = await setSpotifyClientId(clientId);
+  }
+
+  async function handleConnectSpotify(clientId: string) {
+    isConnectingSpotify = true;
+    try {
+      accountsLibrary = await connectSpotifyAccount(clientId);
+    } finally {
+      isConnectingSpotify = false;
+    }
+  }
+
+  async function handleOpenSpotifyLogin() {
+    await openSpotifyLoginWindow();
+  }
+
+  async function handleConnectSpotifyCookie(cookies: string) {
+    accountsLibrary = await connectSpotifyCookie(cookies);
+  }
+
+  async function handleImportSpotifyLink(url: string) {
+    accountsLibrary = await importSpotifyLink(url);
+  }
+
+  async function handleDisconnectSpotify() {
+    accountsLibrary = await disconnectSpotifyAccount();
+    if (librarySourceTab === "spotify") {
+      librarySourceTab = "queue";
+      selectedPlaylist = null;
+      playlistTracks = [];
+    }
+  }
+
+  async function handleOpenYtmLogin() {
+    await openYtmLoginWindow();
+  }
+
+  async function handleConnectYtmCookies(cookies: string) {
+    accountsLibrary = await connectYtmCookies(cookies);
+  }
+
+  async function handleDisconnectYtm() {
+    accountsLibrary = await disconnectYtmAccount();
+    if (librarySourceTab === "ytm") {
+      librarySourceTab = "queue";
+      selectedPlaylist = null;
+      playlistTracks = [];
     }
   }
 
@@ -319,10 +632,14 @@
     sampleRate = snap.sampleRate;
     audioQuality = snap.audioQuality;
     if (snap.currentTrack) {
-      currentTrack = snap.currentTrack;
-      const matchedIdx = queue.findIndex((t) => t.id === snap.currentTrack?.id);
+      const fresh = snap.currentTrack;
+      currentTrack = fresh;
+      const matchedIdx = queue.findIndex((t) => t.id === fresh.id);
       if (matchedIdx >= 0) {
         currentIndex = matchedIdx;
+        if (fresh.coverUrl && queue[matchedIdx].coverUrl !== fresh.coverUrl) {
+          queue = queue.map((t, idx) => (idx === matchedIdx ? { ...t, coverUrl: fresh.coverUrl } : t));
+        }
       }
     }
   }
@@ -545,8 +862,10 @@
   async function handleClearCache() {
     try {
       resolverStatus = await clearAudioCache();
+      downloadedTracks = [];
       queue = queue.map((t) => (t.source === "local" || t.isDemo ? t : { ...t, cached: false }));
       searchResults = searchResults.map((t) => ({ ...t, cached: false }));
+      playlistTracks = playlistTracks.map((t) => ({ ...t, cached: false }));
     } catch (e) {
       errorMsg = String(e);
     }
@@ -644,12 +963,21 @@
       if (frame.durationMs > 0) {
         durationMs = frame.durationMs;
       }
-      subBass = frame.subBass;
-      bass = frame.bass;
-      mid = frame.mid;
-      high = frame.high;
-      beat = frame.beat;
-      spectrum = frame.spectrum;
+      const visualReactive = activeTab === "stage" || activeTab === "lyrics" || cinemaOpen;
+      if (visualReactive) {
+        subBass = frame.subBass;
+        bass = frame.bass;
+        mid = frame.mid;
+        high = frame.high;
+        beat = frame.beat;
+        spectrum = frame.spectrum;
+      } else if (beat !== 0) {
+        subBass = 0;
+        bass = 0;
+        mid = 0;
+        high = 0;
+        beat = 0;
+      }
     });
 
     getPlaybackState().then((snap) => {
@@ -678,6 +1006,26 @@
     getEqState().then((eq) => {
       if (!disposed) eqState = eq;
     }).catch(() => {});
+    getAccountsLibrary().then((lib) => {
+      if (!disposed) accountsLibrary = lib;
+    }).catch(() => {});
+    refreshDownloadsState();
+    refreshDiscordRpcStatus();
+
+    const unlistenDownloadsPromise = listen<ResolverStatus>(
+      "sonido://downloads-updated",
+      () => {
+        refreshDownloadsState();
+    refreshDiscordRpcStatus();
+      },
+    );
+
+    const unlistenAccountsPromise = listen<SyncedLibraryPayload>(
+      "sonido://accounts-updated",
+      (event) => {
+        accountsLibrary = event.payload;
+      },
+    );
 
     const unlistenPalettePromise = listen<ColorPalette>("sonido://palette", (event) => {
       palette = event.payload;
@@ -697,8 +1045,43 @@
       if (snap.playbackError && !errorMsg) {
         errorMsg = snap.playbackError;
       }
+
+      const nowPerf = performance.now();
+      if (snap.currentTrack) {
+        if (listenTrackId !== snap.currentTrack.id) {
+          listenTrackId = snap.currentTrack.id;
+          listenAccumMs = 0;
+          listenRecorded = false;
+          listenLastTickPerf = nowPerf;
+        } else if (snap.isPlaying && !isBuffering) {
+          const dt = Math.min(1000, Math.max(0, nowPerf - listenLastTickPerf));
+          listenAccumMs += dt;
+          if (!listenRecorded && !snap.currentTrack.isDemo && snap.currentTrack.source !== "local") {
+            const dur = snap.durationMs > 0 ? snap.durationMs : snap.currentTrack.durationMs;
+            const thresholdMs =
+              dur > 0 && dur < 85_000 ? Math.max(10_000, Math.round(dur * 0.35)) : 30_000;
+            if (listenAccumMs >= thresholdMs) {
+              listenRecorded = true;
+              const activeSnapTrack = snap.currentTrack;
+              recordTrackListen(activeSnapTrack, Math.round(listenAccumMs))
+                .then((promoted) => {
+                  if (promoted) {
+                    refreshDownloadsState();
+    refreshDiscordRpcStatus();
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      }
+      listenLastTickPerf = nowPerf;
+
       if (pollTick % 6 === 0 && isPlaying) {
         refreshResolverStatus();
+      }
+      if (pollTick % 6 === 0 && activeTab === "settings") {
+        refreshDiscordRpcStatus();
       }
       if (snap.endedCount > lastEndedCount) {
         lastEndedCount = snap.endedCount;
@@ -790,6 +1173,8 @@
       unlistenPalettePromise.then((u) => u());
       unlistenLyricsPromise.then((u) => u());
       unlistenLyricsCfgPromise.then((u) => u());
+      unlistenAccountsPromise.then((u) => u());
+      unlistenDownloadsPromise.then((u) => u());
     };
   });
 </script>
@@ -803,7 +1188,8 @@
           node instanceof Element &&
           (node.classList.contains("resolver-wrap") ||
             node.classList.contains("audio-wrap") ||
-            node.classList.contains("lp-dropdown-wrap")),
+            node.classList.contains("lp-dropdown-wrap") ||
+            node.classList.contains("result-more-wrap")),
       );
     if (!insidePopover) {
       closePopovers();
@@ -815,7 +1201,7 @@
   <div class="cinema-shell">
     <CinemaStage
       theme={cinemaTheme}
-      {lyrics}
+      lyrics={activeDisplayLyrics}
       track={currentTrack}
       coverUrl={coverFor(currentTrack) ?? sonidoLogo}
       {palette}
@@ -828,12 +1214,15 @@
       isFullscreen={cinemaFullscreen}
       showClock={cinemaClock}
       oledDark={cinemaOled}
+      hasRomanized={hasRomanizedLyrics}
+      romanizeEnabled={romanizeLyrics}
       onThemeChange={(t) => (cinemaTheme = t)}
       onOffsetDelta={(delta) => updateLyricsConfig({ offsetMs: lyricsConfig.offsetMs + delta })}
       onResetOffset={() => updateLyricsConfig({ offsetMs: 0 })}
       onToggleFullscreen={toggleCinemaFullscreen}
       onToggleClock={() => (cinemaClock = !cinemaClock)}
       onToggleOledDark={() => (cinemaOled = !cinemaOled)}
+      onToggleRomanize={() => (romanizeLyrics = !romanizeLyrics)}
       onExit={exitCinemaStage}
     />
   </div>
@@ -1086,6 +1475,39 @@
         {/if}
       </div>
 
+      <!-- Connected Accounts Shortcut -->
+      <button
+        type="button"
+        class="pill-btn accounts-pill"
+        onclick={() => {
+          activeTab = "settings";
+          closePopovers();
+        }}
+        title="Connected YouTube Music & Spotify Accounts"
+      >
+        {#if accountsLibrary.accounts.youtubeMusic.connected}
+          <ProviderLogo provider="ytm" size={14} />
+        {/if}
+        {#if accountsLibrary.accounts.spotify.connected || accountsLibrary.playlists.some((p) => p.provider === "spotify")}
+          <ProviderLogo provider="spotify" size={14} />
+        {/if}
+        {#if !accountsLibrary.accounts.youtubeMusic.connected && !accountsLibrary.accounts.spotify.connected && !accountsLibrary.playlists.some((p) => p.provider === "spotify")}
+          <span class="dot"></span>
+          <span>Accounts</span>
+        {:else}
+          <span>
+            {[
+              accountsLibrary.accounts.youtubeMusic.connected ? "YTM" : null,
+              accountsLibrary.accounts.spotify.connected || accountsLibrary.playlists.some((p) => p.provider === "spotify")
+                ? "Spotify"
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+        {/if}
+      </button>
+
       <!-- Theme Switch Pill (Light / Dark) -->
       <button
         type="button"
@@ -1096,99 +1518,176 @@
         {themeMode === "dark" ? "☀️ Light" : "🌙 Dark"}
       </button>
 
-      <!-- Cache Status -->
-      <div class="resolver-wrap">
-        <button
-          type="button"
-          class="pill-btn"
-          onclick={() => {
-            const next = !showResolverMenu;
-            closePopovers();
-            showResolverMenu = next;
-          }}
-        >
-          <span class="dot ok"></span>
-          <span>{resolverStatus ? formatBytes(resolverStatus.cacheBytes) : "Cache"}</span>
-        </button>
-
-        {#if showResolverMenu}
-          <div class="popover">
-            <div class="pop-row"><span>Streamer</span><strong>Pure Rust</strong></div>
-            <div class="pop-row"><span>Cached</span><strong>{resolverStatus?.cacheFiles ?? 0} ({formatBytes(resolverStatus?.cacheBytes ?? 0)})</strong></div>
-            <div class="pop-actions">
-              <button type="button" class="pill-mini" onclick={handleClearCache}>Clear Cache</button>
-            </div>
-          </div>
-        {/if}
-      </div>
+      <!-- Downloads Shortcut Pill -->
+      <button
+        type="button"
+        class="pill-btn accounts-pill"
+        class:accent={activeTab === "queue" && librarySourceTab === "downloaded"}
+        onclick={() => {
+          closePopovers();
+          selectedPlaylist = null;
+          playlistTracks = [];
+          librarySourceTab = "downloaded";
+          activeTab = "queue";
+        }}
+        title="Open Downloaded Songs"
+      >
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1">
+          <path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 19h16" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>Downloads{downloadedTracks.length > 0 ? ` (${downloadedTracks.length})` : ""}</span>
+      </button>
     </div>
   </header>
 
   <!-- Desktop Main Body: Left Navigation Rail + Content Canvas -->
-  <div class="main-body">
-    <aside class="nav-rail">
+  <div class="main-body" class:rail-collapsed={!sidebarExpanded}>
+    <aside class="nav-rail" class:collapsed={!sidebarExpanded}>
       <nav class="nav-links">
-        <button type="button" class="nav-item" class:active={activeTab === "home"} onclick={() => { activeTab = "home"; closePopovers(); }}>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeTab === "home"}
+          onclick={() => { activeTab = "home"; closePopovers(); }}
+          title="Home"
+          aria-label="Home"
+        >
           <span class="nav-ico">⌂</span>
-          <span>Home</span>
-        </button>
-        <button type="button" class="nav-item" class:active={activeTab === "discover"} onclick={() => { activeTab = "discover"; closePopovers(); }}>
-          <span class="nav-ico">⌕</span>
-          <span>Discover</span>
-        </button>
-        <button type="button" class="nav-item" class:active={activeTab === "stage"} onclick={() => { activeTab = "stage"; closePopovers(); }}>
-          <span class="nav-ico">◉</span>
-          <span>Now Playing</span>
-        </button>
-        <button type="button" class="nav-item" class:active={activeTab === "queue"} onclick={() => { activeTab = "queue"; closePopovers(); }}>
-          <span class="nav-ico">☰</span>
-          <span>Queue &amp; Library</span>
-          {#if queue.length > 0}
-            <span class="nav-badge">{queue.length}</span>
+          {#if sidebarExpanded}
+            <span>Home</span>
           {/if}
         </button>
-        <button type="button" class="nav-item" class:active={activeTab === "lyrics"} onclick={() => { activeTab = "lyrics"; closePopovers(); }}>
-          <span class="nav-ico">❝</span>
-          <span>Synced Lyrics</span>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeTab === "discover"}
+          onclick={() => { activeTab = "discover"; closePopovers(); }}
+          title="Discover"
+          aria-label="Discover"
+        >
+          <span class="nav-ico">⌕</span>
+          {#if sidebarExpanded}
+            <span>Discover</span>
+          {/if}
         </button>
-        <button type="button" class="nav-item" class:active={activeTab === "settings"} onclick={() => { activeTab = "settings"; closePopovers(); }}>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeTab === "stage"}
+          onclick={() => { activeTab = "stage"; closePopovers(); }}
+          title="Now Playing"
+          aria-label="Now Playing"
+        >
+          <span class="nav-ico">◉</span>
+          {#if sidebarExpanded}
+            <span>Now Playing</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeTab === "queue"}
+          onclick={() => { activeTab = "queue"; closePopovers(); }}
+          title="Queue & Library"
+          aria-label="Queue & Library"
+        >
+          <span class="nav-ico">☰</span>
+          {#if sidebarExpanded}
+            <span>Queue &amp; Library</span>
+            {#if queue.length > 0}
+              <span class="nav-badge">{queue.length}</span>
+            {/if}
+          {:else if queue.length > 0}
+            <span class="nav-badge compact">{queue.length}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeTab === "lyrics"}
+          onclick={() => { activeTab = "lyrics"; closePopovers(); }}
+          title="Synced Lyrics"
+          aria-label="Synced Lyrics"
+        >
+          <span class="nav-ico">❝</span>
+          {#if sidebarExpanded}
+            <span>Synced Lyrics</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeTab === "settings"}
+          onclick={() => { activeTab = "settings"; closePopovers(); }}
+          title="Settings"
+          aria-label="Settings"
+        >
           <span class="nav-ico">⚙</span>
-          <span>AutoEQ &amp; Settings</span>
+          {#if sidebarExpanded}
+            <span>Settings</span>
+          {/if}
         </button>
       </nav>
 
-      <!-- Compact Live Queue Shortcut inside Rail -->
-      <div class="rail-queue">
-        <div class="rail-queue-head">
-          <span>Up Next</span>
-          <button type="button" onclick={handleAddFiles}>+ Files</button>
+      {#if sidebarExpanded}
+        <!-- Compact Live Queue Shortcut inside Rail -->
+        <div class="rail-queue">
+          <div class="rail-queue-head">
+            <span>Up Next</span>
+            <button type="button" onclick={handleAddFiles}>+ Files</button>
+          </div>
+          {#if queue.length === 0}
+            <p class="rail-empty">Drop audio files or search a song above.</p>
+          {:else}
+            <ul class="rail-list">
+              {#each queue as track, i (track.id)}
+                <li>
+                  <button
+                    type="button"
+                    class="rail-track"
+                    class:active={currentTrack?.id === track.id}
+                    onclick={() => playQueueIndex(i)}
+                  >
+                    <span class="rt-num">{i + 1}</span>
+                    <span class="rt-title">{track.title}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
         </div>
-        {#if queue.length === 0}
-          <p class="rail-empty">Drop audio files or search a song above.</p>
-        {:else}
-          <ul class="rail-list">
-            {#each queue as track, i (track.id)}
-              <li>
-                <button
-                  type="button"
-                  class="rail-track"
-                  class:active={currentTrack?.id === track.id}
-                  onclick={() => playQueueIndex(i)}
-                >
-                  <span class="rt-num">{i + 1}</span>
-                  <span class="rt-title">{track.title}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-
-      {#if lowEndMode}
-        <button type="button" class="low-end-badge" onclick={() => (activeTab = "settings")}>
-          Low-End Smooth · 30Hz
-        </button>
       {/if}
+
+      <div class="rail-footer">
+        {#if !sidebarExpanded}
+          <button
+            type="button"
+            class="nav-item compact-btn"
+            onclick={handleAddFiles}
+            title="Add Audio Files"
+            aria-label="Add Audio Files"
+          >
+            <span class="nav-ico">+</span>
+          </button>
+        {/if}
+        {#if lowEndMode && sidebarExpanded}
+          <button type="button" class="low-end-badge" onclick={() => (activeTab = "settings")}>
+            Low-End Smooth · 30Hz
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="nav-item rail-toggle-btn"
+          onclick={() => (sidebarExpanded = !sidebarExpanded)}
+          title={sidebarExpanded ? "Collapse sidebar" : "Expand sidebar"}
+          aria-label={sidebarExpanded ? "Collapse sidebar" : "Expand sidebar"}
+        >
+          <span class="nav-ico">{sidebarExpanded ? "«" : "»"}</span>
+          {#if sidebarExpanded}
+            <span>Collapse</span>
+          {/if}
+        </button>
+      </div>
     </aside>
 
     <!-- Scrollable Active Page -->
@@ -1196,20 +1695,20 @@
       {#if errorMsg}
         <div class="error-banner">{errorMsg}</div>
       {/if}
-      {#if isBuffering}
-        <div class="buffering-banner">{bufferingLabel}</div>
-      {/if}
 
       {#if activeTab === "home"}
         <HomeView
           {queue}
           {currentTrack}
-          {isPlaying}
           {sonidoLogo}
-          paletteHex1={palette.hexes[0] ?? "#f5f5f7"}
-          paletteHex2={palette.hexes[1] ?? "#d1d1d6"}
           {lowEndMode}
+          {accountsLibrary}
+          {isRefreshingTaste}
+          onRefreshTaste={handleRefreshTaste}
           onPlayTrackIndex={playQueueIndex}
+          onPlayTrackItem={handlePlaySearchResult}
+          onPlayMixTracks={handlePlayPlaylistTracks}
+          onOpenSyncedPlaylist={handleOpenSyncedPlaylist}
           onNavigate={(tab) => (activeTab = tab)}
           onAddFiles={handleAddFiles}
           onAddFolder={handleAddFolder}
@@ -1223,6 +1722,34 @@
               <p>Search any song or artist — resolved directly in Rust with zero ads</p>
             </div>
             <div class="discover-tools">
+              {#if accountsLibrary.accounts.spotify.connected}
+                <div class="source-switch" role="group" aria-label="Search source">
+                  <button
+                    type="button"
+                    class="pill-mini"
+                    class:accent={searchSource === "all"}
+                    onclick={() => (searchSource = "all")}
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    class="pill-mini"
+                    class:accent={searchSource === "ytm"}
+                    onclick={() => (searchSource = "ytm")}
+                  >
+                    YTM
+                  </button>
+                  <button
+                    type="button"
+                    class="pill-mini"
+                    class:accent={searchSource === "spotify"}
+                    onclick={() => (searchSource = "spotify")}
+                  >
+                    Spotify
+                  </button>
+                </div>
+              {/if}
               <button type="button" class="pill-btn" onclick={handleAddFiles}>+ Files</button>
               <button type="button" class="pill-btn" onclick={handleAddFolder}>+ Folder</button>
             </div>
@@ -1234,35 +1761,113 @@
             <div class="discover-empty">
               <img src={sonidoLogo} alt="Sonido" class="hero-logo" />
               <h3>Play Any Song On Demand</h3>
-              <p>Type any song or artist in the search bar at the top. Sonido pulls ad-free audio and caches replays locally.</p>
+              <p>Type any song or artist in the search bar at the top. Songs auto-save after 3 listens for offline playback.</p>
             </div>
           {:else}
             <ul class="search-results">
               {#each searchResults as track (track.id)}
-                <li class="result-row">
-                  <img
-                    class="result-art"
-                    src={coverFor(track) ?? sonidoLogo}
-                    alt={track.title}
-                    referrerpolicy="no-referrer"
-                    onerror={(e) => {
-                      const img = e.currentTarget as HTMLImageElement;
-                      if (img.src !== sonidoLogo) img.src = sonidoLogo;
-                    }}
-                  />
-                  <div class="result-info">
-                    <div class="result-title">
-                      {track.title}
-                      {#if track.cached}
-                        <span class="badge-cached">Cached</span>
-                      {/if}
+                {@const menuKey = "discover:" + track.id}
+                {@const isDl = downloadingIds.includes(track.id)}
+                <li class="result-row" class:active={currentTrack?.id === track.id}>
+                  <button
+                    type="button"
+                    class="result-main"
+                    onclick={() => handlePlaySearchResult(track)}
+                  >
+                    <img
+                      class="result-art"
+                      src={coverFor(track) ?? sonidoLogo}
+                      alt={track.title}
+                      referrerpolicy="no-referrer"
+                      onerror={(e) => {
+                        const img = e.currentTarget as HTMLImageElement;
+                        if (img.src !== sonidoLogo) img.src = sonidoLogo;
+                      }}
+                    />
+                    <div class="result-info">
+                      <div class="result-title">
+                        {track.title}
+                        {#if track.source === "spotify"}
+                          <span class="badge-cached badge-logo">
+                            <ProviderLogo provider="spotify" size={12} />
+                            <span>Spotify</span>
+                          </span>
+                        {:else if track.source === "ytm"}
+                          <span class="badge-cached badge-logo">
+                            <ProviderLogo provider="ytm" size={12} />
+                            <span>YTM</span>
+                          </span>
+                        {/if}
+                        {#if track.cached}
+                          <span class="badge-cached">Downloaded</span>
+                        {/if}
+                      </div>
+                      <div class="result-sub">{track.artist} · {track.album}</div>
                     </div>
-                    <div class="result-sub">{track.artist} · {track.album}</div>
-                  </div>
-                  <span class="result-dur">{formatMs(track.durationMs)}</span>
-                  <div class="result-actions">
-                    <button type="button" class="pill-mini" onclick={() => handleQueueSearchResult(track)}>+ Queue</button>
-                    <button type="button" class="pill-mini accent" onclick={() => handlePlaySearchResult(track)}>Play</button>
+                    <span class="result-dur">{formatMs(track.durationMs)}</span>
+                  </button>
+
+                  <div class="result-more-wrap">
+                    <button
+                      type="button"
+                      class="more-dots-btn"
+                      aria-label="More options"
+                      aria-expanded={openTrackMenuKey === menuKey}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        const next = openTrackMenuKey === menuKey ? null : menuKey;
+                        closePopovers();
+                        openTrackMenuKey = next;
+                      }}
+                    >
+                      ⋯
+                    </button>
+
+                    {#if openTrackMenuKey === menuKey}
+                      <div class="track-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onclick={() => {
+                            openTrackMenuKey = null;
+                            handlePlaySearchResult(track);
+                          }}
+                        >
+                          Play Now
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onclick={() => {
+                            openTrackMenuKey = null;
+                            handlePlayNextTrack(track);
+                          }}
+                        >
+                          Play Next
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onclick={() => {
+                            openTrackMenuKey = null;
+                            handleQueueSearchResult(track);
+                          }}
+                        >
+                          Add to Queue
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={isDl || track.cached}
+                          onclick={() => {
+                            openTrackMenuKey = null;
+                            handleDownloadTrack(track);
+                          }}
+                        >
+                          {track.cached ? "Downloaded ✓" : isDl ? "Downloading..." : "Download for Offline"}
+                        </button>
+                      </div>
+                    {/if}
                   </div>
                 </li>
               {/each}
@@ -1287,8 +1892,8 @@
           {high}
           {beat}
           {spectrum}
-          {lyrics}
-          activeLyricText={activeLyricIndex >= 0 ? (lyrics?.lines[activeLyricIndex]?.text ?? "") : ""}
+          lyrics={activeDisplayLyrics}
+          activeLyricText={activeLyricIndex >= 0 ? (activeDisplayLyrics?.lines[activeLyricIndex]?.text ?? "") : ""}
           {lowEndMode}
           onTogglePlay={handleTogglePlay}
           onPrev={handlePrev}
@@ -1306,10 +1911,42 @@
           {isPlaying}
           {sonidoLogo}
           {palette}
+          {accountsLibrary}
+          {downloadedTracks}
+          {downloadingIds}
+          activeSourceTab={librarySourceTab}
+          {selectedPlaylist}
+          {playlistTracks}
+          {isLoadingPlaylist}
+          onSelectSourceTab={(tab) => {
+            librarySourceTab = tab;
+            if (tab === "queue" || tab === "downloaded") {
+              selectedPlaylist = null;
+              playlistTracks = [];
+            } else if (selectedPlaylist && selectedPlaylist.provider !== tab) {
+              selectedPlaylist = null;
+              playlistTracks = [];
+            }
+          }}
+          onOpenPlaylist={handleOpenSyncedPlaylist}
+          onClosePlaylist={() => {
+            selectedPlaylist = null;
+            playlistTracks = [];
+          }}
+          onPlayPlaylistTracks={handlePlayPlaylistTracks}
+          onQueuePlaylistTracks={handleQueuePlaylistTracks}
+          onDownloadTrack={handleDownloadTrack}
+          onDownloadPlaylist={handleDownloadPlaylist}
+          onRemoveDownload={handleRemoveDownloaded}
+          onClearDownloads={handleClearCache}
+          onPlayTrackItem={handlePlaySearchResult}
           onPlayIndex={playQueueIndex}
           onAddFiles={handleAddFiles}
           onAddFolder={handleAddFolder}
+          onOpenSettings={() => (activeTab = "settings")}
+          onImportSpotifyLink={handleImportSpotifyLink}
           {formatMs}
+          {formatBytes}
         />
       {:else if activeTab === "lyrics"}
         <div
@@ -1377,6 +2014,17 @@
                 {/if}
               </div>
 
+              {#if hasRomanizedLyrics}
+                <button
+                  type="button"
+                  class="pill-mini"
+                  class:accent={romanizeLyrics}
+                  onclick={() => (romanizeLyrics = !romanizeLyrics)}
+                  title="Toggle transliteration between original script and romanized text"
+                >
+                  {romanizeLyrics ? "Romanized ON" : "Romanize"}
+                </button>
+              {/if}
               <button type="button" class="pill-btn accent" onclick={() => openCinemaStage()}>
                 Cinema Stage
               </button>
@@ -1395,17 +2043,17 @@
           <div class="lyrics-scroll" bind:this={lyricsScrollEl}>
             {#if !currentTrack}
               <div class="lyrics-empty">Search a song in Discover or add local files to start synced lyrics.</div>
-            {:else if !lyrics || lyrics.lines.length === 0}
+            {:else if !activeDisplayLyrics || activeDisplayLyrics.lines.length === 0}
               <div class="lyrics-empty">
                 No lyrics found for <strong>{currentTrack.title}</strong>. Try Refresh or place a matching <code>.lrc</code> file alongside local tracks.
               </div>
-            {:else if lyrics.syncMode === "plain"}
-              {#each lyrics.lines as line, idx (idx)}
+            {:else if activeDisplayLyrics.syncMode === "plain"}
+              {#each activeDisplayLyrics.lines as line, idx (idx)}
                 <p class="lyric-line plain">{line.text}</p>
               {/each}
             {:else}
               {@const effPos = Math.max(0, smoothPosMs + 80 - lyricsConfig.offsetMs)}
-              {#each lyrics.lines as line, idx (idx)}
+              {#each activeDisplayLyrics.lines as line, idx (idx)}
                 {@const isActive = idx === activeLyricIndex}
                 {@const isPast = activeLyricIndex >= 0 && idx < activeLyricIndex}
                 <button
@@ -1436,22 +2084,39 @@
           </div>
         </div>
       {:else}
-        <AutoEqSettingsView
+        <SettingsView
           {themeMode}
           {lowEndMode}
           {audioDevices}
           {preferredDevice}
           {resolverStatus}
+          {discordRpcStatus}
           {eqState}
+          {accountsLibrary}
+          {isSyncingAccounts}
+          {isConnectingSpotify}
           onSetTheme={(m) => (themeMode = m)}
           onSetLowEnd={(v) => (lowEndMode = v)}
           onSelectAudioDevice={selectAudioDevice}
           onRefreshDevices={refreshAudioDevices}
           onClearCache={handleClearCache}
+          onSetDownloadConfig={handleSetDownloadConfig}
+          onSetDiscordRpcConfig={handleSetDiscordRpcConfig}
+          onRefreshDiscordRpcStatus={refreshDiscordRpcStatus}
           onUpdateEqConfig={handleUpdateEqConfig}
           onSelectEqPreset={handleSelectEqPreset}
           onImportAutoeqFile={handleImportAutoeqFile}
           onImportAutoeqText={handleImportAutoeqText}
+          onOpenYtmLogin={handleOpenYtmLogin}
+          onConnectYtmCookies={handleConnectYtmCookies}
+          onDisconnectYtm={handleDisconnectYtm}
+          onSaveSpotifyClientId={handleSaveSpotifyClientId}
+          onConnectSpotify={handleConnectSpotify}
+          onOpenSpotifyLogin={handleOpenSpotifyLogin}
+          onConnectSpotifyCookie={handleConnectSpotifyCookie}
+          onImportSpotifyLink={handleImportSpotifyLink}
+          onDisconnectSpotify={handleDisconnectSpotify}
+          onSyncAccounts={handleSyncAccounts}
           {formatBytes}
         />
       {/if}
@@ -1575,7 +2240,9 @@
     filter: blur(72px) saturate(115%);
     opacity: 0.22;
     pointer-events: none;
-    transform: scale(1.08);
+    transform: translate3d(0, 0, 0) scale(1.08);
+    will-change: transform;
+    contain: strict;
   }
 
   :global(:root[data-theme="light"]) .ambient-backdrop {
@@ -1876,6 +2543,11 @@
     grid-template-columns: 230px 1fr;
     min-height: 0;
     overflow: hidden;
+    transition: grid-template-columns 0.18s ease;
+  }
+
+  .main-body.rail-collapsed {
+    grid-template-columns: 64px 1fr;
   }
 
   .nav-rail {
@@ -1888,6 +2560,49 @@
     flex-direction: column;
     gap: 16px;
     min-height: 0;
+  }
+
+  .nav-rail.collapsed {
+    padding: 14px 8px;
+    align-items: center;
+  }
+
+  .nav-rail.collapsed .nav-links {
+    width: 100%;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .nav-rail.collapsed .nav-item {
+    position: relative;
+    width: 44px;
+    height: 42px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 14px;
+  }
+
+  .nav-badge.compact {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    margin-left: 0;
+    font-size: 0.6rem;
+    padding: 1px 5px;
+    line-height: 1.2;
+  }
+
+  .rail-footer {
+    margin-top: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    align-items: center;
+  }
+
+  .nav-rail:not(.collapsed) .rail-footer {
+    align-items: stretch;
   }
 
   .nav-links {
@@ -2040,11 +2755,14 @@
 
   .content-canvas {
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 22px 26px;
     min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 14px;
+    contain: layout style;
+    will-change: scroll-position;
   }
 
   .error-banner {
@@ -2053,15 +2771,6 @@
     background: var(--danger-bg);
     border: 1px solid var(--glass-border-strong);
     color: var(--danger-text);
-    font-size: 0.84rem;
-  }
-
-  .buffering-banner {
-    padding: 9px 15px;
-    border-radius: 16px;
-    background: var(--bg-glass-pill);
-    border: 1px solid var(--glass-border);
-    color: var(--text-primary);
     font-size: 0.84rem;
   }
 
@@ -2094,7 +2803,18 @@
 
   .discover-tools {
     display: flex;
+    align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .source-switch {
+    display: inline-flex;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--bg-glass-pill);
+    border: 1px solid var(--glass-border);
   }
 
   .discover-empty {
@@ -2134,23 +2854,40 @@
   }
 
   .result-row {
-    display: grid;
-    grid-template-columns: 50px 1fr auto auto;
+    position: relative;
+    display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 10px 14px;
+    gap: 8px;
+    padding: 6px 10px;
     border-radius: 18px;
     background: var(--bg-card);
-    backdrop-filter: var(--glass-blur-soft);
-    -webkit-backdrop-filter: var(--glass-blur-soft);
     border: 1px solid var(--glass-border);
-    box-shadow: var(--glass-shadow-soft);
     transition: background 0.14s ease, border-color 0.14s ease;
   }
 
   .result-row:hover {
     background: var(--bg-card-hover);
     border-color: var(--glass-border-strong);
+  }
+
+  .result-row.active {
+    background: var(--bg-glass-strong);
+    border-color: var(--glass-border-strong);
+  }
+
+  .result-main {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: 50px 1fr auto;
+    align-items: center;
+    gap: 14px;
+    padding: 4px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
   }
 
   .result-art {
@@ -2190,9 +2927,70 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .result-actions {
+  .result-more-wrap {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .more-dots-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    font-size: 1.15rem;
+    letter-spacing: 0.05em;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .more-dots-btn:hover {
+    background: var(--bg-glass-pill);
+    border-color: var(--glass-border);
+    color: var(--text-primary);
+  }
+
+  .track-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    z-index: 80;
+    min-width: 190px;
+    padding: 6px;
+    border-radius: 16px;
+    background: var(--bg-popover);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border-strong);
+    box-shadow: var(--glass-shadow);
     display: flex;
-    gap: 6px;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .track-menu button {
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    padding: 8px 12px;
+    border-radius: 10px;
+    font-size: 0.8rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .track-menu button:hover:not(:disabled) {
+    background: var(--bg-card-hover);
+  }
+
+  .track-menu button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .badge-cached {
@@ -2203,6 +3001,13 @@
     border: 1px solid var(--glass-border);
     color: var(--text-primary);
     font-weight: 600;
+  }
+
+  .badge-logo,
+  .accounts-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
   }
 
   /* Synced Lyrics View — Pure Apple Liquid Glass */

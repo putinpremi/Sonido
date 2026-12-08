@@ -26,6 +26,9 @@ pub struct ResolvedStream {
     pub video_id: String,
 }
 
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(300);
+const VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+
 struct CachedVisitorData {
     value: String,
     fetched_at: Instant,
@@ -33,16 +36,30 @@ struct CachedVisitorData {
 
 static VISITOR_DATA_CACHE: Mutex<Option<CachedVisitorData>> = Mutex::new(None);
 
+pub fn invalidate_visitor_data() {
+    if let Ok(mut guard) = VISITOR_DATA_CACHE.lock() {
+        *guard = None;
+    }
+}
+
 async fn get_visitor_data(client: &reqwest::Client) -> String {
     if let Ok(guard) = VISITOR_DATA_CACHE.lock() {
         if let Some(ref cached) = *guard {
-            if cached.fetched_at.elapsed() < Duration::from_secs(1800) && !cached.value.is_empty() {
+            if cached.fetched_at.elapsed() < VISITOR_DATA_TTL && !cached.value.is_empty() {
                 return cached.value.clone();
             }
         }
     }
 
-    let fetched = fetch_visitor_data(client).await.unwrap_or_default();
+    refresh_visitor_data(client).await
+}
+
+async fn refresh_visitor_data(client: &reqwest::Client) -> String {
+    invalidate_visitor_data();
+    let fetched = match fetch_visitor_data(client).await {
+        Some(v) if !v.is_empty() => v,
+        _ => fetch_visitor_id_endpoint(client).await.unwrap_or_default(),
+    };
     if !fetched.is_empty() {
         if let Ok(mut guard) = VISITOR_DATA_CACHE.lock() {
             *guard = Some(CachedVisitorData {
@@ -52,6 +69,35 @@ async fn get_visitor_data(client: &reqwest::Client) -> String {
         }
     }
     fetched
+}
+
+async fn fetch_visitor_id_endpoint(client: &reqwest::Client) -> Option<String> {
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+    let resp = client
+        .post(VISITOR_ID_URL)
+        .timeout(Duration::from_secs(8))
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    let root: Value = resp.json().await.ok()?;
+    root.pointer("/responseContext/visitorData")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
 }
 
 async fn fetch_visitor_data(client: &reqwest::Client) -> Option<String> {
@@ -87,8 +133,10 @@ pub async fn resolve_video_id(
     client: &reqwest::Client,
     track: &TrackInfo,
 ) -> Result<String, String> {
-    if let Some(id) = track.source_id.as_ref().filter(|s| !s.is_empty()) {
-        return Ok(id.clone());
+    if matches!(track.source.as_str(), "ytm" | "youtube") {
+        if let Some(id) = track.source_id.as_ref().filter(|s| !s.is_empty()) {
+            return Ok(id.clone());
+        }
     }
 
     let query = format!("{} - {}", track.artist, track.title);
@@ -101,30 +149,97 @@ pub async fn resolve_video_id(
     Ok(best)
 }
 
+async fn probe_stream_past_1mb(client: &reqwest::Client, resolved: &ResolvedStream) -> bool {
+    if resolved
+        .content_length
+        .map(|len| len <= 1_048_576)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let mut req = client
+        .get(&resolved.url)
+        .timeout(Duration::from_secs(8))
+        .header("Range", "bytes=1048576-1048576");
+    for (k, v) in &resolved.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    match req.send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+pub async fn resolve_audio_stream_for_video(
+    client: &reqwest::Client,
+    video_id: &str,
+) -> Result<ResolvedStream, String> {
+    let visitor_data = get_visitor_data(client).await;
+
+    // 1. Primary: Native Rust InnerTube VISIONOS client (returns direct audio/mp4 M4A URLs supporting full Range 206)
+    let mut last_err;
+    match extract_innertube_visionos(client, video_id, &visitor_data).await {
+        Ok(resolved) => return Ok(resolved),
+        Err(e) => last_err = e,
+    }
+
+    // 1b. If VISIONOS failed (stale/empty visitorData or transient bot check), refresh visitorData and retry VISIONOS once
+    let fresh_vd = refresh_visitor_data(client).await;
+    if !fresh_vd.is_empty() && fresh_vd != visitor_data {
+        match extract_innertube_visionos(client, video_id, &fresh_vd).await {
+            Ok(resolved) => return Ok(resolved),
+            Err(e) => last_err = format!("{last_err} | VISIONOS-retry: {e}"),
+        }
+    }
+
+    // 2. Secondary: Native Rust InnerTube IOS client (only accept if it survives past 1 MiB, since un-tokenized IOS often 403s at 1 MiB)
+    match extract_innertube_ios(client, video_id, &fresh_vd).await {
+        Ok(resolved) if probe_stream_past_1mb(client, &resolved).await => return Ok(resolved),
+        Ok(_) => {
+            last_err = format!("{last_err} | IOS: CDN blocked stream past 1 MiB (403)");
+        }
+        Err(e) => last_err = format!("{last_err} | IOS: {e}"),
+    }
+
+    // 3. Fallback: Federated Piped JSON audio endpoints
+    match extract_with_piped(client, video_id).await {
+        Ok(resolved) => return Ok(resolved),
+        Err(e) => last_err = format!("{last_err} | Piped: {e}"),
+    }
+
+    Err(last_err)
+}
+
 pub async fn resolve_audio_stream(
     client: &reqwest::Client,
     track: &TrackInfo,
 ) -> Result<ResolvedStream, String> {
     let video_id = resolve_video_id(client, track).await?;
-    let visitor_data = get_visitor_data(client).await;
-
-    // 1. Primary: Native Rust InnerTube VISIONOS client (returns direct audio/mp4 M4A URLs supporting full Range 206)
-    let mut last_err;
-    match extract_innertube_visionos(client, &video_id, &visitor_data).await {
+    let last_err = match resolve_audio_stream_for_video(client, &video_id).await {
         Ok(resolved) => return Ok(resolved),
-        Err(e) => last_err = e,
-    }
+        Err(e) => e,
+    };
 
-    // 2. Secondary: Native Rust InnerTube IOS client
-    match extract_innertube_ios(client, &video_id, &visitor_data).await {
-        Ok(resolved) => return Ok(resolved),
-        Err(e) => last_err = format!("{last_err} | IOS: {e}"),
-    }
-
-    // 3. Fallback: Federated Piped JSON audio endpoints
-    match extract_with_piped(client, &video_id).await {
-        Ok(resolved) => return Ok(resolved),
-        Err(e) => last_err = format!("{last_err} | Piped: {e}"),
+    // If the primary video ID is region/bot-blocked, try up to 2 alternate search matches for the same song
+    let query = format!("{} - {}", track.artist, track.title);
+    if !track.title.trim().is_empty() {
+        if let Ok(mut candidates) = search_ytm_innertube(client, &query).await {
+            candidates.sort_by_key(|c| std::cmp::Reverse(score_candidate(track, c)));
+            let mut tried = 0usize;
+            for cand in candidates {
+                let Some(alt_id) = cand.source_id.filter(|id| !id.is_empty() && id != &video_id)
+                else {
+                    continue;
+                };
+                tried += 1;
+                if let Ok(resolved) = resolve_audio_stream_for_video(client, &alt_id).await {
+                    return Ok(resolved);
+                }
+                if tried >= 2 {
+                    break;
+                }
+            }
+        }
     }
 
     Err(format!(

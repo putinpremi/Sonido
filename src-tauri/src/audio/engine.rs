@@ -662,7 +662,7 @@ struct FileSourceState {
 }
 
 impl FileSourceState {
-    fn honest_quality_label(&self, is_local: bool) -> String {
+    fn honest_quality_label(&self, source: &str) -> String {
         let sr_khz = format!("{:.1} kHz", self.src_sample_rate as f32 / 1000.0);
         if self.is_lossless {
             let hi_res = self.bits_per_sample.unwrap_or(16) >= 24 || self.src_sample_rate > 48_000;
@@ -672,7 +672,11 @@ impl FileSourceState {
                 None => format!("{} · {sr_khz} ({tier})", self.codec_name),
             }
         } else {
-            let origin = if is_local { "Lossy" } else { "YouTube Stream · Lossy" };
+            let origin = match source {
+                "local" => "Lossy",
+                "spotify" => "Spotify Match · YouTube Lossy",
+                _ => "YouTube Stream · Lossy",
+            };
             format!("{} · {sr_khz} ({origin})", self.codec_name)
         }
     }
@@ -923,7 +927,7 @@ fn decoder_thread_loop(
                             if track.duration_ms == 0 && probed_dur > 0 {
                                 track.duration_ms = probed_dur;
                             }
-                            let quality = file_state.honest_quality_label(track.source == "local");
+                            let quality = file_state.honest_quality_label(&track.source);
                             shared.duration_ms.store(track.duration_ms, Ordering::Relaxed);
                             shared.frames_played.store(0, Ordering::Relaxed);
                             shared.seek_base_ms.store(0, Ordering::Relaxed);
@@ -963,7 +967,7 @@ fn decoder_thread_loop(
                             if track.duration_ms == 0 && probed_dur > 0 {
                                 track.duration_ms = probed_dur;
                             }
-                            let quality = file_state.honest_quality_label(false);
+                            let quality = file_state.honest_quality_label(&track.source);
                             shared.duration_ms.store(track.duration_ms, Ordering::Relaxed);
                             shared.frames_played.store(0, Ordering::Relaxed);
                             shared.seek_base_ms.store(0, Ordering::Relaxed);

@@ -45,6 +45,30 @@ export interface ResolverStatus {
   cacheBytes: number;
   cacheFiles: number;
   cacheLimitBytes: number;
+  autoCachePlays: number;
+}
+
+export interface DownloadedTrackItem {
+  key: string;
+  track: TrackInfo;
+  sizeBytes: number;
+  playCount: number;
+  totalListenedMs: number;
+  lastAccessed: number;
+  pinned: boolean;
+}
+
+export interface DiscordRpcConfig {
+  enabled: boolean;
+  showTimestamps: boolean;
+  clearOnPause: boolean;
+  showButtons: boolean;
+}
+
+export interface DiscordRpcStatus {
+  config: DiscordRpcConfig;
+  connected: boolean;
+  lastError: string | null;
 }
 
 export interface ColorPalette {
@@ -83,6 +107,7 @@ export interface AudioDeviceInfo {
 
 export interface LyricWord {
   text: string;
+  romanized?: string | null;
   startMs: number;
   endMs: number;
 }
@@ -91,6 +116,7 @@ export interface LyricLine {
   startMs: number;
   endMs: number;
   text: string;
+  romanized?: string | null;
   words: LyricWord[];
   isWordSynced: boolean;
 }
@@ -136,3 +162,40 @@ export interface EqStateResponse {
   curveFreqsHz: number[];
   curveGainsDb: number[];
 }
+
+export interface AccountProviderStatus {
+  connected: boolean;
+  displayName: string | null;
+  handle: string | null;
+  avatarUrl: string | null;
+  playlistCount: number;
+  likedCount: number;
+  lastSyncMs: number | null;
+  lastError: string | null;
+}
+
+export interface AccountsSummary {
+  youtubeMusic: AccountProviderStatus;
+  spotify: AccountProviderStatus;
+  spotifyClientId: string;
+  spotifyRedirectUri: string;
+}
+
+export interface PlaylistSummary {
+  id: string;
+  provider: "ytm" | "spotify";
+  title: string;
+  subtitle: string | null;
+  coverUrl: string | null;
+  trackCount: number;
+  isLikedSongs: boolean;
+}
+
+export interface SyncedLibraryPayload {
+  accounts: AccountsSummary;
+  playlists: PlaylistSummary[];
+  homePicks: TrackInfo[];
+  tastePicks: TrackInfo[];
+}
+
+export type SearchSourceMode = "all" | "ytm" | "spotify";
