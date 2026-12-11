@@ -1,5 +1,6 @@
 <script lang="ts">
   import ProviderLogo from "./ProviderLogo.svelte";
+  import type { RepeatMode } from "../playbackOrder";
   import type {
     ColorPalette,
     DownloadedTrackItem,
@@ -12,6 +13,10 @@
     queue: TrackInfo[];
     currentTrack: TrackInfo | null;
     isPlaying: boolean;
+    shuffleEnabled: boolean;
+    repeatMode: RepeatMode;
+    autoQueueEnabled: boolean;
+    isFetchingAutoQueue: boolean;
     sonidoLogo: string;
     palette: ColorPalette;
     accountsLibrary: SyncedLibraryPayload;
@@ -32,6 +37,9 @@
     onClearDownloads: () => void;
     onPlayTrackItem: (track: TrackInfo) => void;
     onPlayIndex: (index: number) => void;
+    onToggleShuffle: () => void;
+    onCycleRepeat: () => void;
+    onToggleAutoQueue: () => void;
     onAddFiles: () => void;
     onAddFolder: () => void;
     onOpenSettings: () => void;
@@ -44,6 +52,10 @@
     queue,
     currentTrack,
     isPlaying,
+    shuffleEnabled,
+    repeatMode,
+    autoQueueEnabled,
+    isFetchingAutoQueue,
     sonidoLogo,
     accountsLibrary,
     downloadedTracks,
@@ -63,6 +75,9 @@
     onClearDownloads,
     onPlayTrackItem,
     onPlayIndex,
+    onToggleShuffle,
+    onCycleRepeat,
+    onToggleAutoQueue,
     onAddFiles,
     onAddFolder,
     onOpenSettings,
@@ -108,13 +123,12 @@
 
   const heroArt = $derived(currentTrack?.coverUrl || queue[0]?.coverUrl || sonidoLogo);
 
-  function playShuffle() {
+  function handleHeroShuffle() {
     if (queue.length === 0) {
       onAddFiles();
       return;
     }
-    const idx = Math.floor(Math.random() * queue.length);
-    onPlayIndex(idx);
+    onToggleShuffle();
   }
 </script>
 
@@ -134,9 +148,48 @@
       </p>
 
       <div class="hero-btns">
-        <button type="button" class="glass-icon-btn" onclick={playShuffle} title="Shuffle queue">
+        <button
+          type="button"
+          class="glass-icon-btn"
+          class:active={shuffleEnabled}
+          aria-pressed={shuffleEnabled}
+          onclick={handleHeroShuffle}
+          title={shuffleEnabled ? "Shuffle: On" : "Shuffle: Off"}
+        >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
             <path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="glass-icon-btn repeat-btn"
+          class:active={repeatMode !== "off"}
+          aria-label={`Repeat: ${repeatMode}`}
+          onclick={onCycleRepeat}
+          title={repeatMode === "one" ? "Repeat: One" : repeatMode === "all" ? "Repeat: All" : "Repeat: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="m17 2 4 4-4 4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 11v-1a4 4 0 0 1 4-4h14" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="m7 22-4-4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M21 13v1a4 4 0 0 1-4 4H3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          {#if repeatMode === "one"}
+            <span class="repeat-one-badge">1</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="glass-icon-btn"
+          class:active={autoQueueEnabled}
+          aria-pressed={autoQueueEnabled}
+          onclick={onToggleAutoQueue}
+          title={autoQueueEnabled ? "Auto-Add YTM & Spotify Songs: On" : "Auto-Add YTM & Spotify Songs: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
 
@@ -206,7 +259,12 @@
         {sortMode === "added" ? "Order added ↑" : "Title A–Z ↑"}
       </button>
 
-      <span class="count-label">{queue.length} {queue.length === 1 ? "Track" : "Tracks"}</span>
+      <span class="count-label">
+        {#if isFetchingAutoQueue}
+          Adding similar songs… ·
+        {/if}
+        {queue.length} {queue.length === 1 ? "Track" : "Tracks"}
+      </span>
     </div>
 
     <!-- Track List -->
@@ -732,6 +790,7 @@
   }
 
   .glass-icon-btn {
+    position: relative;
     width: 38px;
     height: 38px;
     border-radius: 999px;
@@ -741,11 +800,28 @@
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: background 0.14s ease;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
   .glass-icon-btn:hover {
     background: var(--bg-card-hover);
+  }
+
+  .glass-icon-btn.active {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: transparent;
+  }
+
+  .repeat-one-badge {
+    position: absolute;
+    font-size: 0.58rem;
+    font-weight: 800;
+    line-height: 1;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
   }
 
   .glass-play-btn {

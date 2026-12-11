@@ -761,6 +761,150 @@ impl AccountsManager {
         self.payload()
     }
 
+    pub async fn autoplay_recommendations(
+        &self,
+        client: &reqwest::Client,
+        seed_track: &TrackInfo,
+        exclude_ids: &[String],
+        exclude_keys: &[String],
+        limit: usize,
+    ) -> Vec<TrackInfo> {
+        let max_out = limit.clamp(1, 20);
+        let primary_artist = seed_track
+            .artist
+            .split([',', '&', '•'])
+            .next()
+            .unwrap_or(&seed_track.artist)
+            .trim()
+            .to_string();
+
+        let (ytm_opt, sp_opt, sp_client_id, sp_cooldown_until, local_sp_pool) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sp_pool: Vec<TrackInfo> = guard
+                .home_picks
+                .iter()
+                .filter(|t| t.source == "spotify")
+                .cloned()
+                .collect();
+            for imp in &guard.stored.imported_spotify_playlists {
+                sp_pool.extend(imp.tracks.iter().cloned());
+            }
+            (
+                guard.stored.youtube_music.clone(),
+                guard.stored.spotify.clone(),
+                guard.stored.spotify_client_id.clone(),
+                guard.spotify_rate_limited_until_ms,
+                sp_pool,
+            )
+        };
+
+        let ytm_fut = async {
+            let mut out = Vec::new();
+            let vid = if matches!(seed_track.source.as_str(), "ytm" | "youtube") {
+                seed_track.source_id.clone()
+            } else {
+                let q = if !primary_artist.is_empty()
+                    && !primary_artist.eq_ignore_ascii_case("Unknown Artist")
+                {
+                    format!("{} - {}", primary_artist, seed_track.title)
+                } else {
+                    seed_track.title.clone()
+                };
+                search_ytm_innertube(client, &q)
+                    .await
+                    .ok()
+                    .and_then(|list| list.into_iter().next())
+                    .and_then(|m| m.source_id)
+            };
+            if let Some(v) = vid {
+                out.extend(fetch_ytm_radio_for_seed(client, ytm_opt.as_ref(), &v).await);
+            }
+            out.retain(|t| !is_non_official_audio_track(t));
+            if out.len() < 4
+                && !primary_artist.is_empty()
+                && !primary_artist.eq_ignore_ascii_case("YouTube Music")
+                && !primary_artist.eq_ignore_ascii_case("Unknown Artist")
+            {
+                if let Ok(mut hits) = search_ytm_innertube(client, &primary_artist).await {
+                    hits.retain(|t| !is_non_official_audio_track(t));
+                    shuffle_with_rng(&mut hits);
+                    hits.truncate(6);
+                    out.extend(hits);
+                }
+            }
+            out
+        };
+
+        let sp_fut = async {
+            let mut out = Vec::new();
+            let mut hit_429 = false;
+            if let Some(mut sp) = sp_opt {
+                if now_ms() >= sp_cooldown_until {
+                    match ensure_fresh_spotify(client, &mut sp, &sp_client_id).await {
+                        Ok(updated) => {
+                            if updated {
+                                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.stored.spotify = Some(sp.clone());
+                                let _ = save_stored_accounts(&self.store_path, &guard.stored);
+                            }
+                            let (recs, rate_limited) = fetch_spotify_recommendations_for_seed(
+                                client,
+                                &sp,
+                                seed_track,
+                                &primary_artist,
+                            )
+                            .await;
+                            out = recs;
+                            hit_429 = rate_limited;
+                        }
+                        Err(e) => {
+                            hit_429 = e.contains("429");
+                        }
+                    }
+                }
+            }
+            (out, hit_429)
+        };
+
+        let (ytm_recs, (mut sp_recs, sp_hit_429)) = tokio::join!(ytm_fut, sp_fut);
+
+        if sp_hit_429 {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.spotify_rate_limited_until_ms = now_ms().saturating_add(600_000);
+        }
+
+        // Only supplement Spotify library picks when at least one network source succeeded
+        // (avoids queuing uncached online tracks while offline).
+        if (!ytm_recs.is_empty() || !sp_recs.is_empty()) && sp_recs.len() < max_out && !local_sp_pool.is_empty() {
+            let primary_lower = primary_artist.to_ascii_lowercase();
+            let mut same_artist: Vec<TrackInfo> = Vec::new();
+            let mut other_library: Vec<TrackInfo> = Vec::new();
+            for t in local_sp_pool {
+                if !primary_lower.is_empty()
+                    && primary_lower != "unknown artist"
+                    && t.artist.to_ascii_lowercase().contains(&primary_lower)
+                {
+                    same_artist.push(t);
+                } else {
+                    other_library.push(t);
+                }
+            }
+            shuffle_with_rng(&mut same_artist);
+            shuffle_with_rng(&mut other_library);
+            sp_recs.extend(same_artist.into_iter().take(4));
+            sp_recs.extend(other_library.into_iter().take(6));
+        }
+
+        merge_autoplay_recommendations(
+            seed_track,
+            ytm_recs,
+            sp_recs,
+            exclude_ids,
+            exclude_keys,
+            max_out,
+        )
+    }
+
     pub async fn fetch_playlist_tracks(
         &self,
         client: &reqwest::Client,
@@ -2169,40 +2313,46 @@ pub fn parse_ytm_next_radio_tracks(root: &Value) -> Vec<TrackInfo> {
         match v {
             Value::Object(map) => {
                 if let Some(panel) = map.get("playlistPanelVideoRenderer") {
-                    if let Some(video_id) = panel.get("videoId").and_then(|s| s.as_str()) {
-                        if !video_id.is_empty() {
-                            if let Some(title) = panel.get("title").and_then(extract_runs_text) {
-                                let artist = panel
-                                    .get("longBylineText")
-                                    .or_else(|| panel.get("shortBylineText"))
-                                    .and_then(|b| b.get("runs"))
-                                    .and_then(|r| r.as_array())
-                                    .and_then(|arr| arr.first())
-                                    .and_then(|x| x.get("text"))
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("YouTube Music")
-                                    .trim()
-                                    .to_string();
-                                let duration_ms = panel
-                                    .get("lengthText")
-                                    .and_then(extract_runs_text)
-                                    .and_then(|s| parse_mm_ss_ms(&s))
-                                    .unwrap_or(0);
-                                let cover_url = extract_best_thumbnail(panel.get("thumbnail"));
-                                out.push(TrackInfo {
-                                    id: format!("taste_{video_id}"),
-                                    path: String::new(),
-                                    title,
-                                    artist,
-                                    album: String::from("For Your Taste"),
-                                    duration_ms,
-                                    cover_data_url: None,
-                                    cover_url,
-                                    source: String::from("ytm"),
-                                    source_id: Some(video_id.to_string()),
-                                    is_demo: false,
-                                    cached: false,
-                                });
+                    let video_type = panel
+                        .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                        .and_then(|s| s.as_str());
+                    let is_official_audio = video_type.map_or(true, |vt| vt == "MUSIC_VIDEO_TYPE_ATV");
+                    if is_official_audio {
+                        if let Some(video_id) = panel.get("videoId").and_then(|s| s.as_str()) {
+                            if !video_id.is_empty() {
+                                if let Some(title) = panel.get("title").and_then(extract_runs_text) {
+                                    let artist = panel
+                                        .get("longBylineText")
+                                        .or_else(|| panel.get("shortBylineText"))
+                                        .and_then(|b| b.get("runs"))
+                                        .and_then(|r| r.as_array())
+                                        .and_then(|arr| arr.first())
+                                        .and_then(|x| x.get("text"))
+                                        .and_then(|s| s.as_str())
+                                        .unwrap_or("YouTube Music")
+                                        .trim()
+                                        .to_string();
+                                    let duration_ms = panel
+                                        .get("lengthText")
+                                        .and_then(extract_runs_text)
+                                        .and_then(|s| parse_mm_ss_ms(&s))
+                                        .unwrap_or(0);
+                                    let cover_url = extract_best_thumbnail(panel.get("thumbnail"));
+                                    out.push(TrackInfo {
+                                        id: format!("taste_{video_id}"),
+                                        path: String::new(),
+                                        title,
+                                        artist,
+                                        album: String::from("For Your Taste"),
+                                        duration_ms,
+                                        cover_data_url: None,
+                                        cover_url,
+                                        source: String::from("ytm"),
+                                        source_id: Some(video_id.to_string()),
+                                        is_demo: false,
+                                        cached: false,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2236,13 +2386,16 @@ async fn fetch_ytm_radio_for_seed(
         "isAudioOnly": true,
         "enablePersistentPlaylistPanel": true
     });
-    let root = if let Some(sess) = ytm {
-        ytm_auth_post(client, "next", &sess.cookie_header, &sess.sapisid, body)
+    let mut root = if let Some(sess) = ytm {
+        ytm_auth_post(client, "next", &sess.cookie_header, &sess.sapisid, body.clone())
             .await
             .ok()
     } else {
+        None
+    };
+    if root.is_none() {
         let url = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
-        client
+        if let Ok(resp) = client
             .post(url)
             .header("User-Agent", BROWSER_UA)
             .header("Origin", YTM_ORIGIN)
@@ -2251,37 +2404,292 @@ async fn fetch_ytm_radio_for_seed(
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .ok()
-            .and_then(|r| if r.status().is_success() { Some(r) } else { None })
-            .and_then(|_| None)
-    };
-    let root = match root {
-        Some(v) => Some(v),
-        None => {
-            let url = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
-            let body2 = json!({
-                "context": ytm_context(),
-                "videoId": video_id,
-                "playlistId": format!("RDAMVM{video_id}"),
-                "isAudioOnly": true
-            });
-            match client
-                .post(url)
-                .header("User-Agent", BROWSER_UA)
-                .header("Origin", YTM_ORIGIN)
-                .header("Referer", "https://music.youtube.com/")
-                .json(&body2)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
-                _ => None,
+        {
+            if resp.status().is_success() {
+                root = resp.json::<Value>().await.ok();
             }
         }
-    };
+    }
     root.map(|v| parse_ytm_next_radio_tracks(&v))
         .unwrap_or_default()
+}
+
+async fn fetch_spotify_recommendations_for_seed(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    seed_track: &TrackInfo,
+    primary_artist: &str,
+) -> (Vec<TrackInfo>, bool) {
+    let mut out = Vec::new();
+    let mut hit_429 = false;
+
+    let mut sp_seed_id = if seed_track.source == "spotify" {
+        seed_track.source_id.clone()
+    } else {
+        None
+    };
+
+    if sp_seed_id.is_none() {
+        let query = if !primary_artist.is_empty()
+            && !primary_artist.eq_ignore_ascii_case("Unknown Artist")
+        {
+            format!("{} {}", seed_track.title, primary_artist)
+        } else {
+            seed_track.title.clone()
+        };
+        match search_spotify_tracks(client, session, &query).await {
+            Ok(mut found) => {
+                if let Some(first) = found.first() {
+                    sp_seed_id = first.source_id.clone();
+                }
+                if found.len() > 1 {
+                    found.remove(0);
+                    out.extend(found.into_iter().take(4));
+                }
+            }
+            Err(e) => {
+                if e.contains("429") {
+                    return (out, true);
+                }
+            }
+        }
+    }
+
+    if let Some(ref sid) = sp_seed_id {
+        let rec_url = format!(
+            "https://api.spotify.com/v1/recommendations?seed_tracks={}&limit=10",
+            url_encode(sid)
+        );
+        match spotify_get_json(client, session, &rec_url).await {
+            Ok(v) => {
+                if let Some(arr) = v.get("tracks").and_then(|t| t.as_array()) {
+                    let mut recs: Vec<TrackInfo> = arr
+                        .iter()
+                        .filter_map(parse_spotify_track_json)
+                        .collect();
+                    if !recs.is_empty() {
+                        recs.append(&mut out);
+                        out = recs;
+                    }
+                }
+            }
+            Err(e) => {
+                if e.contains("429") {
+                    hit_429 = true;
+                }
+            }
+        }
+    }
+
+    out.retain(|t| !is_non_official_audio_track(t));
+
+    if !hit_429
+        && out.len() < 4
+        && !primary_artist.is_empty()
+        && !primary_artist.eq_ignore_ascii_case("Unknown Artist")
+    {
+        match search_spotify_tracks(client, session, primary_artist).await {
+            Ok(mut hits) => {
+                hits.retain(|t| !is_non_official_audio_track(t));
+                shuffle_with_rng(&mut hits);
+                hits.truncate(6);
+                out.extend(hits);
+            }
+            Err(e) => {
+                if e.contains("429") {
+                    hit_429 = true;
+                }
+            }
+        }
+    }
+
+    (out, hit_429)
+}
+
+pub fn is_non_official_audio_track(track: &TrackInfo) -> bool {
+    let tl = track.title.trim().to_ascii_lowercase();
+    let al = track.album.trim().to_ascii_lowercase();
+    let ar = track.artist.trim().to_ascii_lowercase();
+
+    if tl.is_empty() || ar == "youtube" || ar == "youtube music" || ar.ends_with("vevo") {
+        return true;
+    }
+
+    const VIDEO_MARKERS: &[&str] = &[
+        "official video",
+        "official music video",
+        "music video",
+        "official mv",
+        "(mv)",
+        "[mv]",
+        "m/v",
+        "lyric video",
+        "lyrics video",
+        "official lyric",
+        "official visualizer",
+        "(visualizer)",
+        "[visualizer]",
+        "(visualiser)",
+        "[visualiser]",
+        "video edit",
+        "vertical video",
+        "behind the scenes",
+        "making of",
+    ];
+
+    const LIVE_TITLE_MARKERS: &[&str] = &[
+        "live at ",
+        "live from ",
+        "live in ",
+        "live on ",
+        "live version",
+        "live performance",
+        "live session",
+        "live recording",
+        "(live)",
+        "[live]",
+        "(live ",
+        "[live ",
+        "- live",
+        "– live",
+        "— live",
+        "/ live",
+        "| live",
+        "tiny desk",
+        "live lounge",
+        "mtv unplugged",
+        "unplugged",
+        "colors show",
+        "a colors show",
+        "vevo ctrl",
+    ];
+
+    const DERIVATIVE_MARKERS: &[&str] = &[
+        "karaoke",
+        "instrumental version",
+        "slowed",
+        "reverb",
+        "sped up",
+        "speed up",
+        "nightcore",
+        "8d audio",
+        "bass boosted",
+        "(cover)",
+        "[cover]",
+        "cover by",
+    ];
+
+    const LIVE_ALBUM_MARKERS: &[&str] = &[
+        "live at ",
+        "live from ",
+        "live in ",
+        "live on ",
+        "(live)",
+        "[live]",
+        "- live",
+        "– live",
+        "— live",
+        "mtv unplugged",
+        "live lounge",
+        "tiny desk",
+        "in concert",
+    ];
+
+    if VIDEO_MARKERS.iter().any(|m| tl.contains(m))
+        || LIVE_TITLE_MARKERS.iter().any(|m| tl.contains(m))
+        || DERIVATIVE_MARKERS.iter().any(|m| tl.contains(m))
+        || LIVE_ALBUM_MARKERS.iter().any(|m| al.contains(m))
+    {
+        return true;
+    }
+
+    false
+}
+
+pub fn merge_autoplay_recommendations(
+    seed_track: &TrackInfo,
+    ytm_recs: Vec<TrackInfo>,
+    sp_recs: Vec<TrackInfo>,
+    exclude_ids: &[String],
+    exclude_keys: &[String],
+    limit: usize,
+) -> Vec<TrackInfo> {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    seen_ids.insert(seed_track.id.clone());
+    if let Some(ref sid) = seed_track.source_id {
+        seen_ids.insert(sid.clone());
+    }
+    seen_keys.insert(normalize_song_key(&seed_track.title, &seed_track.artist));
+
+    for id in exclude_ids {
+        if !id.is_empty() {
+            seen_ids.insert(id.clone());
+        }
+    }
+    for key in exclude_keys {
+        if !key.is_empty() {
+            seen_keys.insert(key.clone());
+        }
+    }
+
+    let filter_valid = |tracks: Vec<TrackInfo>| -> Vec<TrackInfo> {
+        let mut local_keys = HashSet::new();
+        tracks
+            .into_iter()
+            .filter(|t| {
+                if t.title.trim().is_empty()
+                    || is_station_or_non_song(&t.title, "", &t.artist, t.source_id.as_deref())
+                    || is_non_official_audio_track(t)
+                {
+                    return false;
+                }
+                let sid = t.source_id.as_deref().unwrap_or(&t.id);
+                let key = normalize_song_key(&t.title, &t.artist);
+                !seen_ids.contains(&t.id)
+                    && !seen_ids.contains(sid)
+                    && !seen_keys.contains(&key)
+                    && local_keys.insert(key)
+            })
+            .collect()
+    };
+
+    let ytm_clean = filter_valid(ytm_recs);
+    let sp_clean = filter_valid(sp_recs);
+    let max_len = ytm_clean.len().max(sp_clean.len());
+    let mut out = Vec::with_capacity(limit);
+
+    let mut try_push = |track: TrackInfo| -> bool {
+        if out.len() >= limit {
+            return true;
+        }
+        let sid = track.source_id.as_deref().unwrap_or(&track.id).to_string();
+        let key = normalize_song_key(&track.title, &track.artist);
+        if seen_ids.contains(&track.id) || seen_ids.contains(&sid) || seen_keys.contains(&key) {
+            return false;
+        }
+        seen_ids.insert(track.id.clone());
+        seen_ids.insert(sid);
+        seen_keys.insert(key);
+        out.push(track);
+        out.len() >= limit
+    };
+
+    for i in 0..max_len {
+        if let Some(y) = ytm_clean.get(i) {
+            if try_push(y.clone()) {
+                break;
+            }
+        }
+        if let Some(s) = sp_clean.get(i) {
+            if try_push(s.clone()) {
+                break;
+            }
+        }
+    }
+
+    out
 }
 
 async fn generate_taste_recommendations(
@@ -3286,5 +3694,104 @@ mod tests {
         assert_eq!(tracks[0].artist, "The Weeknd");
         assert_eq!(tracks[0].duration_ms, 361_000);
         assert_eq!(tracks[0].source_id.as_deref(), Some("abc123XYZ00"));
+    }
+
+    #[test]
+    fn merges_autoplay_recommendations_and_deduplicates_across_providers() {
+        let make = |id: &str, sid: &str, title: &str, artist: &str, source: &str| TrackInfo {
+            id: id.to_string(),
+            path: String::new(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: String::from("Album"),
+            duration_ms: 180_000,
+            cover_data_url: None,
+            cover_url: None,
+            source: source.to_string(),
+            source_id: Some(sid.to_string()),
+            is_demo: false,
+            cached: false,
+        };
+
+        let seed = make("seed_1", "vid_seed", "Night Dancer", "imase", "ytm");
+        let ytm_recs = vec![
+            make("taste_seed", "vid_seed", "Night Dancer", "imase", "ytm"), // excluded seed
+            make("ytm_station", "RDAMVM111", "imase YouTube Station", "YouTube Music", "ytm"), // filtered station
+            make("ytm_live", "vid_live", "Espresso - Live at Coachella 2026", "Sabrina Carpenter", "ytm"), // filtered live
+            make("ytm_ov", "vid_ov", "deja vu (Official Video)", "Olivia Rodrigo", "ytm"), // filtered official video
+            make("ytm_a", "vid_a", "Odoriko", "Vaundy", "ytm"),
+            make("ytm_b", "vid_b", "Shinunoga E-Wa", "Fujii Kaze", "ytm"),
+        ];
+        let sp_recs = vec![
+            make("sp_dup_a", "sp_a", "Odoriko", "Vaundy", "spotify"), // duplicate by title|artist
+            make("sp_live", "sp_live", "Love Story (Live from Paris)", "Taylor Swift", "spotify"), // filtered live
+            make("sp_c", "sp_c", "KICK BACK", "Kenshi Yonezu", "spotify"),
+            make("sp_d", "sp_d", "Overdose", "natori", "spotify"),
+        ];
+
+        let merged = merge_autoplay_recommendations(
+            &seed,
+            ytm_recs,
+            sp_recs,
+            &[String::from("ytm_b")],
+            &[],
+            5,
+        );
+        let titles: Vec<&str> = merged.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Odoriko", "KICK BACK", "Overdose"]);
+        assert_eq!(merged[0].source, "ytm");
+        assert_eq!(merged[1].source, "spotify");
+        assert_eq!(merged[2].source, "spotify");
+        assert!(!is_non_official_audio_track(&make("ok_1", "1", "Live Forever", "Oasis", "spotify")));
+        assert!(!is_non_official_audio_track(&make("ok_2", "2", "Video Games", "Lana Del Rey", "spotify")));
+    }
+
+    #[test]
+    fn parse_ytm_next_radio_skips_music_videos_and_ugc() {
+        let radio = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "omv123",
+                                "title": { "runs": [{ "text": "deja vu" }] },
+                                "longBylineText": { "runs": [{ "text": "Olivia Rodrigo" }] },
+                                "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "videoId": "omv123",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "atv123",
+                                "title": { "runs": [{ "text": "deja vu" }] },
+                                "longBylineText": { "runs": [{ "text": "Olivia Rodrigo" }] },
+                                "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "videoId": "atv123",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let tracks = parse_ytm_next_radio_tracks(&radio);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].source_id.as_deref(), Some("atv123"));
     }
 }

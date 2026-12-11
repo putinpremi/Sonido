@@ -29,10 +29,22 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYwMUQwRjJCNUM5NzkwREIKUldUYmtKZGNLdzhkWUZ0cW14TXEyWndLMHFQNlFISmYvdmhpN2RFWlVWMlg2d2RBcWZ2L2R6UW4K",
+      "endpoints": [
+        "https://github.com/v01dSync/Sonido/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

@@ -1,7 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { getVersion } from "@tauri-apps/api/app";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+  import { relaunch } from "@tauri-apps/plugin-process";
+  import { check } from "@tauri-apps/plugin-updater";
   import sonidoLogo from "./assets/sonido-logo.jpg";
   import SettingsView from "./lib/components/SettingsView.svelte";
   import HomeView from "./lib/components/HomeView.svelte";
@@ -20,6 +23,7 @@
     fetchLyrics,
     getAccountsLibrary,
     getAudioDevices,
+    getAutoplayRecommendations,
     getCurrentLyrics,
     getCurrentPalette,
     getDiscordRpcStatus,
@@ -38,7 +42,6 @@
     pickAndImportAutoeqFile,
     pickAudioFiles,
     pickAudioFolder,
-    playDemo,
     playTrack,
     prefetchTrack,
     recordTrackListen,
@@ -63,6 +66,17 @@
     togglePlayPause,
   } from "./lib/playerApi";
   import { findActiveLineIndex, wordSweepProgress } from "./lib/lyricsSync";
+  import {
+    buildShuffleOrder,
+    countUpcomingTracks,
+    cycleRepeatMode,
+    getNextTrackIndex,
+    getPrevTrackIndex,
+    normalizeSongKey,
+    resolveOrderIndices,
+    syncShuffleOrder,
+    type RepeatMode,
+  } from "./lib/playbackOrder";
   import type {
     AudioDeviceInfo,
     AudioFrame,
@@ -81,6 +95,7 @@
     SearchSourceMode,
     SyncedLibraryPayload,
     TrackInfo,
+    AppUpdateState,
   } from "./lib/types";
 
   type NavTab = "home" | "discover" | "stage" | "queue" | "lyrics" | "settings";
@@ -88,10 +103,20 @@
   const storedTheme = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_theme_mode") : null;
   const storedLowEnd = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_low_end_mode") : null;
   const storedSidebar = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_sidebar_expanded") : null;
+  const storedShuffle = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_shuffle_enabled") : null;
+  const storedRepeat = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_repeat_mode") : null;
+  const storedAutoQueue = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_auto_queue_enabled") : null;
 
   let themeMode = $state<"dark" | "light">(storedTheme === "light" ? "light" : "dark");
   let lowEndMode = $state<boolean>(storedLowEnd === "true");
   let sidebarExpanded = $state<boolean>(storedSidebar === "true");
+  let shuffleEnabled = $state<boolean>(storedShuffle === "true");
+  let repeatMode = $state<RepeatMode>(
+    storedRepeat === "all" || storedRepeat === "one" ? storedRepeat : "off",
+  );
+  let autoQueueEnabled = $state<boolean>(storedAutoQueue !== "false");
+  let isFetchingAutoQueue = $state<boolean>(false);
+  let shuffleOrder = $state<string[]>([]);
 
   let queue = $state<TrackInfo[]>([]);
   let searchQuery = $state("");
@@ -115,6 +140,7 @@
   const LYRICS_PROVIDERS = [
     { id: "auto", label: "Auto (Best Sync)" },
     { id: "betterlyrics", label: "Apple TTML" },
+    { id: "lastwave", label: "LastWave" },
     { id: "lyricsplus", label: "LyricsPlus" },
     { id: "netease", label: "NetEase" },
     { id: "lrclib", label: "LRCLIB" },
@@ -123,6 +149,17 @@
 
   let resolverStatus = $state<ResolverStatus | null>(null);
   let discordRpcStatus = $state<DiscordRpcStatus | null>(null);
+  let appUpdate = $state<AppUpdateState>({
+    currentVersion: "0.1.0",
+    phase: "idle",
+    availableVersion: null,
+    releaseNotes: null,
+    progressPct: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    lastCheckedMs: null,
+    error: null,
+  });
   let showGlowMenu = $state(false);
   let showLyricsMenu = $state(false);
   let showLyricsProviderMenu = $state(false);
@@ -263,6 +300,10 @@
   let isSeeking = false;
   let lastEndedCount = 0;
   let playSeq = 0;
+  let autoQueueSeq = 0;
+  let autoQueueInFlightSeedId: string | null = null;
+  let activeAutoQueuePromise: Promise<number> | null = null;
+  const playedHistoryKeys = new Set<string>();
   let listenTrackId: string | null = null;
   let listenAccumMs = 0;
   let listenRecorded = false;
@@ -289,6 +330,30 @@
   $effect(() => {
     try {
       localStorage.setItem("sonido_sidebar_expanded", sidebarExpanded ? "true" : "false");
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  $effect(() => {
+    try {
+      localStorage.setItem("sonido_shuffle_enabled", shuffleEnabled ? "true" : "false");
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  $effect(() => {
+    try {
+      localStorage.setItem("sonido_repeat_mode", repeatMode);
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  $effect(() => {
+    try {
+      localStorage.setItem("sonido_auto_queue_enabled", autoQueueEnabled ? "true" : "false");
     } catch {
       // ignore storage errors
     }
@@ -331,8 +396,150 @@
     const firstAddedIndex = queue.length;
     if (uniqueNew.length > 0) {
       queue = [...queue, ...uniqueNew];
+      if (shuffleEnabled) {
+        shuffleOrder = syncShuffleOrder(
+          shuffleOrder,
+          queue.map((t) => t.id),
+          currentTrack?.id ?? null,
+        );
+      }
     }
     return uniqueNew.length > 0 ? firstAddedIndex : queue.findIndex((t) => t.id === tracks[0].id);
+  }
+
+  function getActivePlaybackOrder(): number[] {
+    if (shuffleEnabled && shuffleOrder.length === 0 && queue.length > 0) {
+      shuffleOrder = buildShuffleOrder(
+        queue.map((t) => t.id),
+        currentTrack?.id ?? queue[currentIndex]?.id ?? null,
+      );
+    }
+    return resolveOrderIndices(queue, shuffleEnabled, shuffleOrder);
+  }
+
+  function toggleShuffle(startIfIdle = false) {
+    const next = !shuffleEnabled;
+    shuffleEnabled = next;
+    if (next) {
+      const anchorId = !isStopped ? (currentTrack?.id ?? queue[currentIndex]?.id ?? null) : null;
+      shuffleOrder = buildShuffleOrder(
+        queue.map((t) => t.id),
+        anchorId,
+      );
+      if (startIfIdle && queue.length > 0 && (!currentTrack || isStopped)) {
+        const order = resolveOrderIndices(queue, true, shuffleOrder);
+        if (order.length > 0) {
+          void playQueueIndex(order[0]);
+        }
+      }
+    } else {
+      shuffleOrder = [];
+    }
+  }
+
+  function handleCycleRepeat() {
+    repeatMode = cycleRepeatMode(repeatMode);
+  }
+
+  function prefetchUpcomingIfNeeded(activeIdx: number) {
+    if (queue.length <= 1 || repeatMode === "one") return;
+    const order = getActivePlaybackOrder();
+    const { nextIndex } = getNextTrackIndex({
+      queueLength: queue.length,
+      currentIndex: activeIdx,
+      order,
+      repeatMode,
+      reason: "auto",
+    });
+    if (nextIndex !== null && nextIndex !== activeIdx) {
+      const nextTrack = queue[nextIndex];
+      if (nextTrack && nextTrack.source !== "local" && !nextTrack.isDemo && !nextTrack.cached) {
+        prefetchTrack(nextTrack).catch(() => {});
+      }
+    }
+  }
+
+  async function ensureAutoplayQueue(
+    seedTrack: TrackInfo,
+    desiredBatch = 5,
+    awaitExisting = false,
+  ): Promise<number> {
+    if (!autoQueueEnabled || seedTrack.isDemo) return 0;
+
+    if (activeAutoQueuePromise) {
+      if (awaitExisting || autoQueueInFlightSeedId === seedTrack.id) {
+        return awaitExisting ? activeAutoQueuePromise : 0;
+      }
+    }
+
+    const seq = ++autoQueueSeq;
+    autoQueueInFlightSeedId = seedTrack.id;
+    isFetchingAutoQueue = true;
+
+    const task = (async () => {
+      try {
+        const excludeIds = Array.from(
+          new Set(
+            queue.flatMap((t) => (t.sourceId ? [t.id, t.sourceId] : [t.id])),
+          ),
+        );
+        const excludeKeys = Array.from(
+          new Set([
+            ...Array.from(playedHistoryKeys),
+            ...queue.map((t) => normalizeSongKey(t.title, t.artist)),
+          ]),
+        );
+        const recs = await getAutoplayRecommendations(
+          seedTrack,
+          excludeIds,
+          excludeKeys,
+          desiredBatch,
+        );
+        if (seq !== autoQueueSeq || !autoQueueEnabled || recs.length === 0) {
+          return 0;
+        }
+        const beforeLen = queue.length;
+        appendTracks(recs);
+        const added = Math.max(0, queue.length - beforeLen);
+        if (added > 0 && currentIndex >= 0 && !isStopped) {
+          prefetchUpcomingIfNeeded(currentIndex);
+        }
+        return added;
+      } catch {
+        return 0;
+      } finally {
+        if (seq === autoQueueSeq) {
+          isFetchingAutoQueue = false;
+          autoQueueInFlightSeedId = null;
+          activeAutoQueuePromise = null;
+        }
+      }
+    })();
+
+    activeAutoQueuePromise = task;
+    return task;
+  }
+
+  function maybeTopUpAutoplay(activeIdx: number, track: TrackInfo) {
+    if (!autoQueueEnabled || track.isDemo || activeIdx < 0) return;
+    const order = getActivePlaybackOrder();
+    const upcoming = countUpcomingTracks(order, activeIdx);
+    if (upcoming >= 5) return;
+    const batch = upcoming === 0 ? 5 : Math.max(2, 5 - upcoming);
+    void ensureAutoplayQueue(track, batch, false);
+  }
+
+  function toggleAutoQueue() {
+    const next = !autoQueueEnabled;
+    autoQueueEnabled = next;
+    if (next && currentTrack && !isStopped && !currentTrack.isDemo && currentIndex >= 0) {
+      maybeTopUpAutoplay(currentIndex, currentTrack);
+    } else if (!next) {
+      autoQueueSeq += 1;
+      isFetchingAutoQueue = false;
+      autoQueueInFlightSeedId = null;
+      activeAutoQueuePromise = null;
+    }
   }
 
   async function refreshDownloadsState() {
@@ -373,6 +580,7 @@
     const seq = ++playSeq;
     errorMsg = null;
     const track = queue[idx];
+    playedHistoryKeys.add(normalizeSongKey(track.title, track.artist));
     listenTrackId = track.id;
     listenAccumMs = 0;
     listenRecorded = false;
@@ -390,13 +598,8 @@
       applySnapshot(snap);
       refreshResolverStatus();
 
-      if (queue.length > 1) {
-        const nextIdx = (idx + 1) % queue.length;
-        const nextTrack = queue[nextIdx];
-        if (nextTrack && nextTrack.source !== "local" && !nextTrack.isDemo && !nextTrack.cached) {
-          prefetchTrack(nextTrack).catch(() => {});
-        }
-      }
+      prefetchUpcomingIfNeeded(idx);
+      maybeTopUpAutoplay(idx, track);
     } catch (e) {
       if (seq === playSeq) {
         errorMsg = String(e);
@@ -436,6 +639,14 @@
     }
     nextList.splice(targetIdx, 0, track);
     queue = nextList;
+    if (shuffleEnabled) {
+      shuffleOrder = syncShuffleOrder(
+        shuffleOrder,
+        queue.map((t) => t.id),
+        currentTrack?.id ?? null,
+        track.id,
+      );
+    }
   }
 
   async function handleDownloadTrack(track: TrackInfo) {
@@ -539,6 +750,13 @@
       }
     }
     const startIdx = appendTracks(ordered);
+    if (shuffle) {
+      shuffleEnabled = true;
+      shuffleOrder = buildShuffleOrder(
+        queue.map((t) => t.id),
+        startIdx >= 0 ? queue[startIdx]?.id ?? null : null,
+      );
+    }
     if (startIdx >= 0) {
       await playQueueIndex(startIdx);
     }
@@ -670,40 +888,33 @@
     }
   }
 
-  async function handlePlayDemo() {
-    errorMsg = null;
-    isStopped = false;
-    try {
-      const snap = await playDemo();
-      applySnapshot(snap);
-      if (snap.currentTrack) {
-        const idx = appendTracks([snap.currentTrack]);
-        currentIndex = idx;
-      }
-    } catch (e) {
-      errorMsg = String(e);
+  async function playStarterTrackOrDiscover() {
+    if (queue.length > 0) {
+      const idx = currentIndex >= 0 && currentIndex < queue.length ? currentIndex : 0;
+      await playQueueIndex(idx);
+      return;
     }
+    const starter =
+      accountsLibrary.homePicks[0] ??
+      accountsLibrary.tastePicks[0] ??
+      downloadedTracks[0]?.track ??
+      null;
+    if (starter) {
+      await handlePlaySearchResult(starter);
+      return;
+    }
+    activeTab = "discover";
   }
 
   async function handleTogglePlay() {
     if (isBuffering) return;
     if (!currentTrack || isStopped) {
-      if (queue.length > 0) {
-        const idx = currentIndex >= 0 && currentIndex < queue.length ? currentIndex : 0;
-        await playQueueIndex(idx);
-      } else {
-        await handlePlayDemo();
-      }
+      await playStarterTrackOrDiscover();
       return;
     }
     const snap = await togglePlayPause();
     if (!snap.hasSource) {
-      if (queue.length > 0) {
-        const idx = currentIndex >= 0 && currentIndex < queue.length ? currentIndex : 0;
-        await playQueueIndex(idx);
-      } else {
-        await handlePlayDemo();
-      }
+      await playStarterTrackOrDiscover();
       return;
     }
     applySnapshot(snap);
@@ -716,14 +927,66 @@
       applySnapshot(snap);
       return;
     }
-    const prevIdx = currentIndex > 0 ? currentIndex - 1 : queue.length - 1;
-    await playQueueIndex(prevIdx);
+    const order = getActivePlaybackOrder();
+    const prevIdx = getPrevTrackIndex(order, currentIndex);
+    if (prevIdx !== null) {
+      await playQueueIndex(prevIdx);
+    }
+  }
+
+  async function advanceQueue(reason: "auto" | "manual") {
+    if (queue.length === 0) return;
+    let order = getActivePlaybackOrder();
+    let { nextIndex, wrapPass } = getNextTrackIndex({
+      queueLength: queue.length,
+      currentIndex,
+      order,
+      repeatMode,
+      reason,
+    });
+
+    if (nextIndex === null && reason === "auto" && autoQueueEnabled) {
+      const seed = queue[currentIndex] ?? currentTrack;
+      if (seed && !seed.isDemo) {
+        const added = await ensureAutoplayQueue(seed, 5, true);
+        if (added > 0) {
+          order = getActivePlaybackOrder();
+          const retry = getNextTrackIndex({
+            queueLength: queue.length,
+            currentIndex,
+            order,
+            repeatMode,
+            reason,
+          });
+          nextIndex = retry.nextIndex;
+          wrapPass = retry.wrapPass;
+        }
+      }
+    }
+
+    if (nextIndex === null) {
+      isStopped = true;
+      isPlaying = false;
+      return;
+    }
+
+    let targetIndex = nextIndex;
+    if (wrapPass && shuffleEnabled && queue.length > 1) {
+      const finishedId = queue[currentIndex]?.id ?? currentTrack?.id ?? null;
+      shuffleOrder = buildShuffleOrder(
+        queue.map((t) => t.id),
+        null,
+        finishedId,
+      );
+      order = resolveOrderIndices(queue, true, shuffleOrder);
+      targetIndex = order[0] ?? nextIndex;
+    }
+
+    await playQueueIndex(targetIndex);
   }
 
   async function handleNext() {
-    if (queue.length === 0) return;
-    const nextIdx = (currentIndex + 1) % queue.length;
-    await playQueueIndex(nextIdx);
+    await advanceQueue("manual");
   }
 
   async function handleStop() {
@@ -900,6 +1163,98 @@
     eqState = await importAutoeqText(text, name);
   }
 
+  async function runAppUpdate(silentOnFailure = false) {
+    if (
+      appUpdate.phase === "checking" ||
+      appUpdate.phase === "downloading" ||
+      appUpdate.phase === "installing"
+    ) {
+      return;
+    }
+
+    appUpdate = {
+      ...appUpdate,
+      phase: "checking",
+      error: null,
+      progressPct: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+    };
+
+    try {
+      const update = await check();
+      const checkedAt = Date.now();
+      if (!update) {
+        appUpdate = {
+          ...appUpdate,
+          phase: "up_to_date",
+          availableVersion: null,
+          releaseNotes: null,
+          lastCheckedMs: checkedAt,
+          error: null,
+        };
+        return;
+      }
+
+      appUpdate = {
+        ...appUpdate,
+        phase: "downloading",
+        availableVersion: update.version,
+        releaseNotes: update.body ?? null,
+        lastCheckedMs: checkedAt,
+        progressPct: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+      };
+
+      let downloaded = 0;
+      let total = 0;
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          appUpdate = {
+            ...appUpdate,
+            phase: "downloading",
+            totalBytes: total,
+            downloadedBytes: 0,
+            progressPct: 0,
+          };
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          const pct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+          appUpdate = {
+            ...appUpdate,
+            downloadedBytes: downloaded,
+            totalBytes: total,
+            progressPct: pct,
+          };
+        } else if (event.event === "Finished") {
+          appUpdate = {
+            ...appUpdate,
+            phase: "installing",
+            progressPct: 100,
+          };
+        }
+      });
+
+      await relaunch();
+    } catch (e) {
+      if (silentOnFailure) {
+        appUpdate = {
+          ...appUpdate,
+          phase: "idle",
+          error: null,
+        };
+      } else {
+        appUpdate = {
+          ...appUpdate,
+          phase: "error",
+          error: String(e),
+        };
+      }
+    }
+  }
+
   function tickLyricsClock() {
     if (isPlaying && !isSeeking) {
       smoothPosMs = lastFramePosMs + Math.min(250, Math.max(0, performance.now() - lastFramePerf));
@@ -942,6 +1297,20 @@
 
   onMount(() => {
     let disposed = false;
+
+    getVersion()
+      .then((ver) => {
+        if (!disposed && ver) {
+          appUpdate = { ...appUpdate, currentVersion: ver };
+        }
+      })
+      .catch(() => {});
+
+    const startupUpdateTimer = !import.meta.env.DEV
+      ? window.setTimeout(() => {
+          if (!disposed) void runAppUpdate(true);
+        }, 1500)
+      : 0;
 
     subscribeAudioFrames((frame: AudioFrame) => {
       if (disposed || isBuffering) return;
@@ -1086,8 +1455,11 @@
       if (snap.endedCount > lastEndedCount) {
         lastEndedCount = snap.endedCount;
         refreshResolverStatus();
-        if (queue.length > 1) {
-          await handleNext();
+        if (queue.length > 0) {
+          await advanceQueue("auto");
+          if (isStopped) {
+            applySnapshot(snap);
+          }
         } else {
           isStopped = true;
           applySnapshot(snap);
@@ -1164,6 +1536,7 @@
 
     return () => {
       disposed = true;
+      if (startupUpdateTimer) window.clearTimeout(startupUpdateTimer);
       window.clearInterval(endCheckTimer);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
@@ -1515,7 +1888,18 @@
         onclick={() => (themeMode = themeMode === "dark" ? "light" : "dark")}
         title="Switch between Light Mode and Dark Mode"
       >
-        {themeMode === "dark" ? "☀️ Light" : "🌙 Dark"}
+        {#if themeMode === "dark"}
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" stroke-linecap="round" />
+          </svg>
+          <span>Light</span>
+        {:else}
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Dark</span>
+        {/if}
       </button>
 
       <!-- Downloads Shortcut Pill -->
@@ -1895,10 +2279,16 @@
           lyrics={activeDisplayLyrics}
           activeLyricText={activeLyricIndex >= 0 ? (activeDisplayLyrics?.lines[activeLyricIndex]?.text ?? "") : ""}
           {lowEndMode}
+          {shuffleEnabled}
+          {repeatMode}
+          {autoQueueEnabled}
           onTogglePlay={handleTogglePlay}
           onPrev={handlePrev}
           onNext={handleNext}
           onStop={handleStop}
+          onToggleShuffle={() => toggleShuffle()}
+          onCycleRepeat={handleCycleRepeat}
+          onToggleAutoQueue={toggleAutoQueue}
           onSeekCommitMs={handleSeekCommitMs}
           onOpenLyrics={() => (activeTab = "lyrics")}
           onOpenCinemaStage={() => openCinemaStage()}
@@ -1909,6 +2299,10 @@
           {queue}
           {currentTrack}
           {isPlaying}
+          {shuffleEnabled}
+          {repeatMode}
+          {autoQueueEnabled}
+          {isFetchingAutoQueue}
           {sonidoLogo}
           {palette}
           {accountsLibrary}
@@ -1941,6 +2335,9 @@
           onClearDownloads={handleClearCache}
           onPlayTrackItem={handlePlaySearchResult}
           onPlayIndex={playQueueIndex}
+          onToggleShuffle={() => toggleShuffle(true)}
+          onCycleRepeat={handleCycleRepeat}
+          onToggleAutoQueue={toggleAutoQueue}
           onAddFiles={handleAddFiles}
           onAddFolder={handleAddFolder}
           onOpenSettings={() => (activeTab = "settings")}
@@ -2091,6 +2488,7 @@
           {preferredDevice}
           {resolverStatus}
           {discordRpcStatus}
+          {appUpdate}
           {eqState}
           {accountsLibrary}
           {isSyncingAccounts}
@@ -2103,6 +2501,7 @@
           onSetDownloadConfig={handleSetDownloadConfig}
           onSetDiscordRpcConfig={handleSetDiscordRpcConfig}
           onRefreshDiscordRpcStatus={refreshDiscordRpcStatus}
+          onCheckUpdate={() => runAppUpdate(false)}
           onUpdateEqConfig={handleUpdateEqConfig}
           onSelectEqPreset={handleSelectEqPreset}
           onImportAutoeqFile={handleImportAutoeqFile}
@@ -2159,16 +2558,58 @@
         />
         <div class="mini-meta">
           <span class="mini-title">{currentTrack?.title ?? "Ready to play"}</span>
-          <span class="mini-artist">{currentTrack?.artist ?? "Click Play or search any song"}</span>
+          <span class="mini-artist">{currentTrack?.artist ?? "Search or pick any song to play"}</span>
         </div>
       </button>
 
       <div class="transport">
+        <button
+          type="button"
+          class="icon-btn"
+          class:active={shuffleEnabled}
+          aria-pressed={shuffleEnabled}
+          onclick={() => toggleShuffle()}
+          title={shuffleEnabled ? "Shuffle: On" : "Shuffle: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
         <button type="button" class="icon-btn" onclick={handlePrev} title="Previous">⏮</button>
         <button type="button" class="play-btn" onclick={handleTogglePlay} title="Play / Pause (Space)">
           {isPlaying ? "⏸" : "▶"}
         </button>
         <button type="button" class="icon-btn" onclick={handleNext} title="Next">⏭</button>
+        <button
+          type="button"
+          class="icon-btn repeat-btn"
+          class:active={repeatMode !== "off"}
+          aria-label={`Repeat: ${repeatMode}`}
+          onclick={handleCycleRepeat}
+          title={repeatMode === "one" ? "Repeat: One" : repeatMode === "all" ? "Repeat: All" : "Repeat: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="m17 2 4 4-4 4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 11v-1a4 4 0 0 1 4-4h14" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="m7 22-4-4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M21 13v1a4 4 0 0 1-4 4H3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          {#if repeatMode === "one"}
+            <span class="repeat-one-badge">1</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          class:active={autoQueueEnabled}
+          aria-pressed={autoQueueEnabled}
+          onclick={toggleAutoQueue}
+          title={autoQueueEnabled ? "Auto-Add YTM & Spotify Songs: On" : "Auto-Add YTM & Spotify Songs: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
         <button type="button" class="icon-btn" onclick={handleStop} title="Stop">⏹</button>
       </div>
 
@@ -2184,8 +2625,19 @@
               if (showAudioMenu) refreshAudioDevices();
             }}
             title="Audio Output Device"
+            aria-label="Audio Output Device"
           >
-            🔊
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" stroke-linejoin="round" />
+              {#if volume <= 0.01}
+                <path d="m22 9-6 6M16 9l6 6" stroke-linecap="round" />
+              {:else if volume < 0.5}
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke-linecap="round" />
+              {:else}
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke-linecap="round" />
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14" stroke-linecap="round" />
+              {/if}
+            </svg>
           </button>
 
           {#if showAudioMenu}
@@ -3289,6 +3741,7 @@
   }
 
   .icon-btn {
+    position: relative;
     width: 34px;
     height: 34px;
     border-radius: 50%;
@@ -3298,10 +3751,28 @@
     border: 1px solid var(--glass-border);
     color: var(--text-primary);
     cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
   .icon-btn:hover {
     background: var(--bg-card-hover);
+  }
+
+  .icon-btn.active {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: transparent;
+  }
+
+  .repeat-one-badge {
+    position: absolute;
+    font-size: 0.56rem;
+    font-weight: 800;
+    line-height: 1;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
   }
 
   .play-btn {

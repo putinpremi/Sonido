@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { buildCodeIdeDocument, visibleCodeCharsAt, type CodeLang } from "../codeLyrics";
   import { findActiveLineIndex, wordSweepProgress } from "../lyricsSync";
   import type { ColorPalette, LyricLine, LyricWord, LyricsTrack, TrackInfo } from "../types";
 
-  export type CinemaTheme = "constellation" | "editorial" | "messages";
+  export type CinemaTheme = "constellation" | "editorial" | "messages" | "code";
 
   interface Props {
     theme: CinemaTheme;
@@ -549,12 +550,96 @@
     raf = requestAnimationFrame(tickScroll);
     return () => cancelAnimationFrame(raf);
   });
+
+  // ---------------------------------------------------------------------------
+  // 4. CODE IDE ENGINE (3D perspective live-typed Python syntax lyrics + drop flip)
+  // ---------------------------------------------------------------------------
+  type CodeThemePref = "auto" | "light" | "dark";
+  let codeThemePref = $state<CodeThemePref>("auto");
+  let codeLang = $state<CodeLang>("python");
+  let codeScrollY = $state(0);
+  let codePanX = $state(0);
+  const CODE_ROW_HEIGHT = 48;
+
+  let codeDoc = $derived.by(() => buildCodeIdeDocument(track, lines, codeLang));
+
+  let activeCodeLineIdx = $derived.by(() => {
+    if (theme !== "code" || codeDoc.lines.length === 0) return 0;
+    let best = 0;
+    for (let i = 0; i < codeDoc.lines.length; i++) {
+      if (codeDoc.lines[i].startMs <= effPos) {
+        best = i;
+      } else {
+        break;
+      }
+    }
+    return best;
+  });
+
+  let codeIsDark = $derived.by(() => {
+    if (oledDark || codeThemePref === "dark") return true;
+    if (codeThemePref === "light") return false;
+    return codeDoc.darkFlipLineIdx > 0 && activeCodeLineIdx >= codeDoc.darkFlipLineIdx;
+  });
+
+  let codeViewportSlice = $derived.by(() => {
+    const start = Math.max(0, activeCodeLineIdx - 7);
+    const end = Math.min(codeDoc.lines.length - 1, activeCodeLineIdx);
+    const out: { line: (typeof codeDoc.lines)[number]; idx: number }[] = [];
+    for (let i = start; i <= end; i++) {
+      out.push({ line: codeDoc.lines[i], idx: i });
+    }
+    return out;
+  });
+
+  $effect(() => {
+    if (theme !== "code") {
+      codeScrollY = 0;
+      codePanX = 0;
+      return;
+    }
+    let raf = 0;
+    let lastT = performance.now();
+
+    const tickCodeCam = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastT) * 0.001));
+      lastT = now;
+      const targetY = activeCodeLineIdx * CODE_ROW_HEIGHT;
+      codeScrollY += (targetY - codeScrollY) * (1 - Math.exp(-10.5 * dt));
+      if (Math.abs(targetY - codeScrollY) < 0.1) codeScrollY = targetY;
+
+      const curLine = codeDoc.lines[activeCodeLineIdx];
+      const typedChars = curLine ? visibleCodeCharsAt(curLine, effPos) + curLine.indent * 2 : 0;
+      const targetX = typedChars > 32 ? Math.min(240, (typedChars - 32) * 8.5) : 0;
+      codePanX += (targetX - codePanX) * (1 - Math.exp(-8.0 * dt));
+      if (Math.abs(targetX - codePanX) < 0.1) codePanX = targetX;
+
+      raf = requestAnimationFrame(tickCodeCam);
+    };
+
+    raf = requestAnimationFrame(tickCodeCam);
+    return () => cancelAnimationFrame(raf);
+  });
+
+  function cycleCodeThemePref() {
+    if (codeThemePref === "auto") codeThemePref = "light";
+    else if (codeThemePref === "light") codeThemePref = "dark";
+    else codeThemePref = "auto";
+  }
+
+  function cycleCodeLang() {
+    if (codeLang === "python") codeLang = "typescript";
+    else if (codeLang === "typescript") codeLang = "rust";
+    else codeLang = "python";
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="cinema-root"
   class:oled-dark={oledDark}
+  class:code-light={theme === "code" && !codeIsDark}
+  class:code-dark={theme === "code" && codeIsDark}
   style={`--v-c1: ${palette.hexes[0] ?? "#f5f5f7"}; --v-c2: ${palette.hexes[1] ?? "#c7c7cc"}`}
   onmousemove={() => (dockVisible = true)}
 >
@@ -608,7 +693,7 @@
     </div>
 
   <!-- THEME 3: MESSAGES (iMessage bubbles + voice note + map card) -->
-  {:else}
+  {:else if theme === "messages"}
     <div class="messages-stage">
       {#if !oledDark}
         <!-- Floating decorative polaroid & blurred card accents matching video1 / video4 -->
@@ -715,6 +800,66 @@
         </div>
       </div>
     </div>
+
+  <!-- THEME 4: CODE IDE (3D perspective Python live-typed lyrics + Light/Dark beat flip) -->
+  {:else}
+    <div class="code-stage" class:is-dark={codeIsDark}>
+      {#if !lyrics || lyrics.lines.length === 0 || lyrics.syncMode === "plain"}
+        <p class="cinema-empty code-empty">
+          {!lyrics || lyrics.lines.length === 0
+            ? "No synced lyrics loaded for this track yet."
+            : "Code IDE needs time-synced lyrics — try Refresh or another provider."}
+        </p>
+      {:else}
+        <div
+          class="code-plane"
+          style={`transform: perspective(1150px) rotateX(${(8.5 + bass * 1.4).toFixed(2)}deg) rotateY(-6.5deg) rotateZ(-2deg) scale(${(1 + beat * 0.014).toFixed(3)})`}
+        >
+          <div class="code-tab-anchor" style={`transform: translate3d(${(-codePanX).toFixed(2)}px, ${(-codeScrollY).toFixed(2)}px, 0)`}>
+            <div class="ide-file-tab">
+              <span>{codeDoc.fileName}</span>
+            </div>
+
+            {#each codeViewportSlice as entry (entry.idx)}
+              {@const cl = entry.line}
+              {@const dist = Math.abs(entry.idx - activeCodeLineIdx)}
+              {@const isActive = entry.idx === activeCodeLineIdx}
+              {@const shown = visibleCodeCharsAt(cl, effPos)}
+              {@const complete = shown >= cl.totalChars}
+              {@const blurPx = isActive ? 0 : Math.min(3.4, dist * 0.78)}
+              {@const rowOpacity = isActive ? 1 : Math.max(0.16, 0.74 - (dist - 1) * 0.14)}
+              <div
+                class="ide-row"
+                class:active={isActive}
+                class:comment={cl.isComment}
+                style={`top: ${entry.idx * CODE_ROW_HEIGHT}px; filter: blur(${blurPx.toFixed(2)}px); opacity: ${rowOpacity.toFixed(2)}`}
+              >
+                <span class="ide-lnum">{String(cl.lineNo).padStart(2, "0")}</span>
+                <span class="ide-code" style={`padding-left: ${cl.indent * 1.35}rem`}>
+                  {#each cl.tokens as tok, ti (ti)}
+                    {@const visibleLen = Math.max(0, Math.min(tok.text.length, shown - tok.charStart))}
+                    {#if visibleLen > 0}
+                      <span class={`tok tok-${tok.kind}`} class:squig={tok.kind === "errorTarget" && complete}>
+                        {tok.text.slice(0, visibleLen)}
+                      </span>
+                    {/if}
+                  {/each}
+                  {#if isActive}
+                    <span class="ide-cursor" aria-hidden="true"></span>
+                  {/if}
+                  {#if cl.diagnostic && shown >= Math.max(1, Math.floor(cl.totalChars * 0.85))}
+                    <span class="ide-diag">
+                      <span class="diag-dot"></span>
+                      {cl.diagnostic}
+                    </span>
+                  {/if}
+                </span>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+    </div>
   {/if}
 
   <!-- CINEMA MINIMAL FLOATING BOTTOM DOCK -->
@@ -742,6 +887,20 @@
             <span>Transliteration</span>
             <button type="button" class="vp-chip" onclick={onToggleRomanize}>
               {romanizeEnabled ? "Romanized" : "Original"}
+            </button>
+          </div>
+        {/if}
+        {#if theme === "code"}
+          <div class="vp-row">
+            <span>IDE Mode</span>
+            <button type="button" class="vp-chip" onclick={cycleCodeThemePref}>
+              {codeThemePref === "auto" ? "Auto Flip" : codeThemePref === "light" ? "Light IDE" : "Dark IDE"}
+            </button>
+          </div>
+          <div class="vp-row">
+            <span>Code Language</span>
+            <button type="button" class="vp-chip" onclick={cycleCodeLang}>
+              {codeLang === "python" ? "Python (.py)" : codeLang === "typescript" ? "TypeScript (.ts)" : "Rust (.rs)"}
             </button>
           </div>
         {/if}
@@ -786,6 +945,13 @@
           onclick={() => onThemeChange("messages")}
         >
           Messages
+        </button>
+        <button
+          type="button"
+          class:active={theme === "code"}
+          onclick={() => onThemeChange("code")}
+        >
+          Code IDE
         </button>
       </div>
 
@@ -834,10 +1000,43 @@
     align-items: center;
     justify-content: center;
     border-radius: 14px;
+    transition: background 0.45s cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .cinema-root.oled-dark {
     background: #000000;
+  }
+
+  .cinema-root.code-light {
+    background: radial-gradient(circle at 50% 45%, #ffffff 0%, #eef2f7 68%, #dde5f0 100%);
+  }
+
+  .cinema-root.code-light .cinema-bg-art {
+    opacity: 0.06 !important;
+  }
+
+  .cinema-root.code-light .cinema-vignette {
+    background: radial-gradient(circle at center, transparent 48%, rgba(148, 163, 184, 0.24) 100%);
+  }
+
+  .cinema-root.code-light .clock-date {
+    color: rgba(15, 23, 42, 0.52);
+  }
+
+  .cinema-root.code-light .clock-time {
+    color: rgba(15, 23, 42, 0.78);
+  }
+
+  .cinema-root.code-dark {
+    background: radial-gradient(circle at 46% 48%, #0a1426 0%, #050811 58%, #020308 100%);
+  }
+
+  .cinema-root.code-dark .cinema-bg-art {
+    opacity: 0.14 !important;
+  }
+
+  .cinema-root.code-dark .cinema-vignette {
+    background: radial-gradient(circle at center, rgba(14, 165, 233, 0.06) 0%, rgba(2, 4, 10, 0.86) 80%);
   }
 
   .cinema-bg-art {
@@ -1523,5 +1722,226 @@
   .vd-hide:hover {
     background: rgba(255, 255, 255, 0.22);
     border-color: rgba(255, 255, 255, 0.30);
+  }
+
+  /* ---- THEME 4: CODE IDE (Python Kinetic Lyrics) ---- */
+  .code-stage {
+    position: relative;
+    z-index: 3;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    padding: 40px 24px 96px;
+    font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
+    --ide-ink: #1e293b;
+    --ide-lnum: rgba(100, 116, 139, 0.55);
+    --ide-kw: #2563eb;
+    --ide-fn: #0284c7;
+    --ide-var: #334155;
+    --ide-type: #059669;
+    --ide-str: #ea580c;
+    --ide-punct: #475569;
+    --ide-comment: #64748b;
+    --ide-band: rgba(14, 165, 233, 0.10);
+    --ide-band-border: rgba(14, 165, 233, 0.22);
+    --ide-cursor: #0ea5e9;
+    --ide-tab-bg: rgba(255, 255, 255, 0.86);
+    --ide-tab-border: rgba(15, 23, 42, 0.08);
+    --ide-tab-ink: #475569;
+    --ide-glow: none;
+  }
+
+  .code-stage.is-dark {
+    --ide-ink: #e2e8f0;
+    --ide-lnum: rgba(148, 163, 184, 0.42);
+    --ide-kw: #60a5fa;
+    --ide-fn: #38bdf8;
+    --ide-var: #cbd5e1;
+    --ide-type: #34d399;
+    --ide-str: #fb923c;
+    --ide-punct: #94a3b8;
+    --ide-comment: #64748b;
+    --ide-band: rgba(56, 189, 248, 0.12);
+    --ide-band-border: rgba(56, 189, 248, 0.26);
+    --ide-cursor: #38bdf8;
+    --ide-tab-bg: rgba(15, 23, 42, 0.72);
+    --ide-tab-border: rgba(148, 163, 184, 0.18);
+    --ide-tab-ink: #94a3b8;
+    --ide-glow: 0 0 18px rgba(56, 189, 248, 0.32);
+  }
+
+  .code-stage:not(.is-dark) .code-empty {
+    color: rgba(15, 23, 42, 0.56);
+  }
+
+  .code-plane {
+    position: relative;
+    width: min(860px, 92vw);
+    height: 360px;
+    transform-style: preserve-3d;
+    transition: transform 0.18s ease-out;
+  }
+
+  .code-tab-anchor {
+    position: relative;
+    width: 100%;
+    top: 50%;
+    margin-top: -24px;
+    will-change: transform;
+  }
+
+  .ide-file-tab {
+    position: absolute;
+    top: -42px;
+    left: 46px;
+    display: inline-flex;
+    align-items: center;
+    padding: 5px 13px;
+    border-radius: 8px;
+    background: var(--ide-tab-bg);
+    border: 1px solid var(--ide-tab-border);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.10);
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--ide-tab-ink);
+    letter-spacing: 0.01em;
+    transition: background 0.45s ease, color 0.45s ease, border-color 0.45s ease;
+  }
+
+  .ide-row {
+    position: absolute;
+    left: 0;
+    right: -140px;
+    height: 48px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 0 18px;
+    border-radius: 9px;
+    font-size: clamp(1.02rem, 2.05vw, 1.38rem);
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+    transition: filter 0.32s ease, opacity 0.32s ease, background 0.35s ease;
+  }
+
+  .ide-row.active {
+    background: var(--ide-band);
+    box-shadow: inset 0 0 0 1px var(--ide-band-border);
+    text-shadow: var(--ide-glow);
+  }
+
+  .ide-lnum {
+    width: 24px;
+    text-align: right;
+    font-size: 0.78rem;
+    font-weight: 500;
+    color: var(--ide-lnum);
+    user-select: none;
+    flex-shrink: 0;
+  }
+
+  .ide-code {
+    display: inline-flex;
+    align-items: center;
+    white-space: pre;
+    color: var(--ide-ink);
+  }
+
+  .tok {
+    white-space: pre;
+  }
+
+  .tok-kw {
+    color: var(--ide-kw);
+    font-weight: 600;
+  }
+
+  .tok-fn {
+    color: var(--ide-fn);
+  }
+
+  .tok-var {
+    color: var(--ide-var);
+  }
+
+  .tok-type {
+    color: var(--ide-type);
+    font-weight: 600;
+  }
+
+  .tok-str {
+    color: var(--ide-str);
+  }
+
+  .tok-punct {
+    color: var(--ide-punct);
+  }
+
+  .tok-comment {
+    color: var(--ide-comment);
+    font-style: italic;
+  }
+
+  .tok-errorTarget {
+    color: var(--ide-fn);
+  }
+
+  .tok.squig {
+    text-decoration: underline wavy #ef4444;
+    text-underline-offset: 4px;
+  }
+
+  .ide-cursor {
+    display: inline-block;
+    width: 2.5px;
+    height: 1.2em;
+    margin-left: 2px;
+    border-radius: 2px;
+    background: var(--ide-cursor);
+    box-shadow: 0 0 10px var(--ide-cursor), 0 0 22px var(--ide-cursor);
+    animation: ide-blink 0.9s steps(2, start) infinite;
+  }
+
+  .ide-diag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 16px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid rgba(239, 68, 68, 0.34);
+    color: #f87171;
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    text-shadow: none;
+    animation: diag-pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+  }
+
+  .code-stage:not(.is-dark) .ide-diag {
+    background: rgba(239, 68, 68, 0.12);
+    color: #dc2626;
+  }
+
+  .diag-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #ef4444;
+  }
+
+  @keyframes ide-blink {
+    0%, 49% { opacity: 1; }
+    50%, 100% { opacity: 0.25; }
+  }
+
+  @keyframes diag-pop {
+    from { opacity: 0; transform: translateX(8px) scale(0.95); }
+    to { opacity: 1; transform: translateX(0) scale(1); }
   }
 </style>

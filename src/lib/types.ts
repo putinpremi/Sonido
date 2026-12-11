@@ -199,3 +199,23 @@ export interface SyncedLibraryPayload {
 }
 
 export type SearchSourceMode = "all" | "ytm" | "spotify";
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "installing"
+  | "up_to_date"
+  | "error";
+
+export interface AppUpdateState {
+  currentVersion: string;
+  phase: UpdatePhase;
+  availableVersion: string | null;
+  releaseNotes: string | null;
+  progressPct: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  lastCheckedMs: number | null;
+  error: string | null;
+}

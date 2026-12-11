@@ -16,7 +16,7 @@ use audio::dsp::{parse_autoeq_text, EqConfig, EqStateResponse};
 use audio::engine::AudioEngine;
 use discord_rpc::{DiscordRpcConfig, DiscordRpcManager, DiscordRpcStatus};
 use media_controls::SystemMediaManager;
-use metadata::{demo_track_info, read_track_metadata, scan_audio_folder};
+use metadata::{read_track_metadata, scan_audio_folder};
 use models::{
     AudioDeviceInfo, AudioFrame, DownloadedTrackItem, LyricsTrack, PlaybackSnapshot, ResolverStatus,
     SyncedLibraryPayload, TrackInfo,
@@ -393,6 +393,28 @@ async fn refresh_taste_recommendations(
     mark_payload_cached(&state.cache, &mut payload);
     let _ = app.emit("sonido://accounts-updated", &payload);
     Ok(payload)
+}
+
+#[tauri::command]
+async fn get_autoplay_recommendations(
+    state: State<'_, AppState>,
+    seed_track: TrackInfo,
+    exclude_ids: Vec<String>,
+    exclude_keys: Vec<String>,
+    limit: Option<usize>,
+) -> Result<Vec<TrackInfo>, String> {
+    let mut tracks = state
+        .accounts
+        .autoplay_recommendations(
+            &state.http,
+            &seed_track,
+            &exclude_ids,
+            &exclude_keys,
+            limit.unwrap_or(6),
+        )
+        .await;
+    mark_cached_flags(&state.cache, &mut tracks);
+    Ok(tracks)
 }
 
 #[tauri::command]
@@ -884,15 +906,7 @@ async fn play_track(
     state.engine.prepare_track_switch(track.clone());
 
     if track.is_demo || track.source == "demo" {
-        let demo = demo_track_info();
-        spawn_palette_refresh(app.clone(), &state, demo.clone());
-        spawn_lyrics_refresh(app, &state, demo.clone());
-        state.media.update_metadata(&demo);
-        state.discord.update_metadata(&demo);
-        let snap = state.engine.play_demo(demo)?;
-        state.media.update_playback(snap.is_playing, snap.position_ms);
-        state.discord.update_playback(snap.is_playing, snap.position_ms);
-        return Ok(snap);
+        return Err(String::from("Demo playback has been disabled."));
     }
 
     if track.source == "local" {
@@ -1033,19 +1047,6 @@ fn play_file(
     state.media.update_metadata(&track);
     state.discord.update_metadata(&track);
     let snap = state.engine.load_and_play_file(pb, track)?;
-    state.media.update_playback(snap.is_playing, snap.position_ms);
-    state.discord.update_playback(snap.is_playing, snap.position_ms);
-    Ok(snap)
-}
-
-#[tauri::command]
-fn play_demo(app: AppHandle, state: State<'_, AppState>) -> Result<PlaybackSnapshot, String> {
-    let track = demo_track_info();
-    spawn_palette_refresh(app.clone(), &state, track.clone());
-    spawn_lyrics_refresh(app, &state, track.clone());
-    state.media.update_metadata(&track);
-    state.discord.update_metadata(&track);
-    let snap = state.engine.play_demo(track)?;
     state.media.update_playback(snap.is_playing, snap.position_ms);
     state.discord.update_playback(snap.is_playing, snap.position_ms);
     Ok(snap)
@@ -1255,6 +1256,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             media.init(app.handle());
 
@@ -1373,6 +1376,7 @@ pub fn run() {
             get_accounts_library,
             sync_accounts_library,
             refresh_taste_recommendations,
+            get_autoplay_recommendations,
             set_spotify_client_id,
             connect_spotify_account,
             connect_spotify_cookie,
@@ -1386,7 +1390,6 @@ pub fn run() {
             play_track,
             prefetch_track,
             play_file,
-            play_demo,
             toggle_play_pause,
             set_playing,
             seek_to,

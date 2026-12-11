@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
@@ -14,6 +15,11 @@ use crate::sources::translit::{lyrics_need_transliteration, populate_lyrics_tran
 
 const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
+const LASTWAVE_LYRICS_URL: &str = "https://clashgram.org/v1/lyrics";
+const LASTWAVE_SEARCH_URL: &str = "https://clashgram.org/v1/search";
+const LASTWAVE_TRACK_URL: &str = "https://clashgram.org/v1/track";
+const LASTWAVE_USER_AGENT: &str =
+    "Sonido/0.1.0 (https://github.com/v01dSync/Sonido; desktop music player)";
 const LYRICSPLUS_MIRRORS: &[&str] = &[
     "https://lyricsplus.prjktla.my.id/v2/lyrics/get",
 ];
@@ -23,6 +29,55 @@ const NETEASE_SEARCH_URL: &str = "https://music.163.com/api/search/get/web";
 const NETEASE_LYRIC_URL: &str = "https://music.163.com/api/song/lyric";
 const YTM_NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const YTM_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+
+static LASTWAVE_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastWaveWord {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default, alias = "startMs", alias = "start_ms")]
+    start: Option<u64>,
+    #[serde(default, alias = "endMs", alias = "end_ms")]
+    end: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastWaveLine {
+    #[serde(default, alias = "startMs", alias = "start_ms")]
+    start: Option<u64>,
+    #[serde(default, alias = "endMs", alias = "end_ms")]
+    end: Option<u64>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    words: Vec<LastWaveWord>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastWaveLyricsResp {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default, alias = "sync_type")]
+    sync_type: Option<String>,
+    #[serde(default)]
+    lines: Vec<LastWaveLine>,
+    #[serde(default, alias = "synced_lyrics")]
+    synced_lyrics: Option<String>,
+    #[serde(default, alias = "plain_lyrics")]
+    plain_lyrics: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,8 +215,8 @@ impl LyricsCacheManager {
             &safe
         };
         let hash = fnv1a_64(raw_key.as_bytes());
-        // _v5 upgrades cached lyrics after restoring live LyricsPlus, BetterLyrics TTML, and NetEase multi-hit YRC
-        self.cache_dir.join(format!("{trimmed}_{hash:016x}_v5.json"))
+        // _v6 upgrades cached lyrics to include LastWave word/line sync alongside existing providers
+        self.cache_dir.join(format!("{trimmed}_{hash:016x}_v6.json"))
     }
 
     pub fn load_cached(&self, track: &TrackInfo) -> Option<LyricsTrack> {
@@ -222,6 +277,7 @@ pub async fn resolve_lyrics_for_track(
     if selected != "auto" && !selected.is_empty() {
         let fetched = match selected.as_str() {
             "betterlyrics" => fetch_betterlyrics_ttml(client, track).await,
+            "lastwave" => fetch_lastwave_lyrics(client, track).await,
             "lyricsplus" => fetch_lyricsplus_lyrics(client, track).await,
             "netease" => fetch_netease_lyrics(client, track).await,
             "lrclib" => fetch_lrclib_lyrics(client, track).await,
@@ -239,6 +295,7 @@ pub async fn resolve_lyrics_for_track(
         }
         let label = match selected.as_str() {
             "betterlyrics" => "BetterLyrics (Apple TTML)",
+            "lastwave" => "LastWave",
             "lyricsplus" => "LyricsPlus",
             "netease" => "NetEase",
             "lrclib" => "LRCLIB",
@@ -295,11 +352,12 @@ pub async fn resolve_lyrics_for_track(
         }
     }
 
-    // 3. Query Apple/Musixmatch word-sync (LyricsPlus + BetterLyrics TTML), NetEase YRC/klyric, and LRCLIB
+    // 3. Query word-sync (LyricsPlus, BetterLyrics TTML, LastWave), NetEase YRC/klyric, and LRCLIB
     // concurrently so true word-by-word timestamps win without stacking network latency.
-    let (lyricsplus_res, betterlyrics_res, netease_res, lrclib_res) = tokio::join!(
+    let (lyricsplus_res, betterlyrics_res, lastwave_res, netease_res, lrclib_res) = tokio::join!(
         fetch_lyricsplus_lyrics(client, track),
         fetch_betterlyrics_ttml(client, track),
+        fetch_lastwave_lyrics(client, track),
         fetch_netease_lyrics(client, track),
         fetch_lrclib_lyrics(client, track),
     );
@@ -314,6 +372,9 @@ pub async fn resolve_lyrics_for_track(
     if let Some(l) = betterlyrics_res {
         candidates.push(l);
     }
+    if let Some(l) = lastwave_res {
+        candidates.push(l);
+    }
     if let Some(l) = netease_res {
         candidates.push(l);
     }
@@ -321,7 +382,7 @@ pub async fn resolve_lyrics_for_track(
         candidates.push(l);
     }
 
-    // Prefer true word-sync > LRCLIB line-sync > NetEase/LyricsPlus line-sync > plain
+    // Prefer true word-sync > LastWave/LRCLIB line-sync > NetEase/LyricsPlus line-sync > plain
     if let Some(mut best) = candidates.into_iter().max_by_key(|c| {
         let provider_bias = if c.source.contains("Local") || c.source.contains("Embedded") {
             40
@@ -329,10 +390,14 @@ pub async fn resolve_lyrics_for_track(
             35
         } else if c.source.contains("BetterLyrics") && c.sync_mode == "word" {
             34
+        } else if c.source.contains("LastWave") && c.sync_mode == "word" {
+            33
         } else if c.source.contains("WordSync") && c.sync_mode == "word" {
             32
         } else if c.source.contains("NetEase") && c.sync_mode == "word" {
             30
+        } else if c.source.contains("LastWave") {
+            22
         } else if c.source.contains("LRCLIB") {
             20
         } else {
@@ -640,6 +705,452 @@ async fn fetch_betterlyrics_ttml(client: &reqwest::Client, track: &TrackInfo) ->
     }
 
     fallback_line
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn is_lastwave_cooled_down() -> bool {
+    now_epoch_ms() < LASTWAVE_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+fn note_lastwave_rate_limit(retry_after_header: Option<&str>) {
+    let secs = retry_after_header
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(15, 300);
+    LASTWAVE_COOLDOWN_UNTIL_MS.store(now_epoch_ms().saturating_add(secs * 1000), Ordering::Relaxed);
+}
+
+async fn fetch_lastwave_lyrics(client: &reqwest::Client, track: &TrackInfo) -> Option<LyricsTrack> {
+    if is_lastwave_cooled_down() {
+        return None;
+    }
+
+    let title_variants = extract_title_variants(&track.title);
+    let clean_artist = clean_artist_name(&track.artist);
+    if title_variants.is_empty() {
+        return None;
+    }
+
+    let generic_album = matches!(
+        track.album.trim().to_ascii_lowercase().as_str(),
+        "" | "for your taste" | "youtube music" | "spotify" | "single" | "unknown album"
+    );
+
+    let mut fallback_line: Option<LyricsTrack> = None;
+
+    for title in &title_variants {
+        if is_lastwave_cooled_down() {
+            return fallback_line;
+        }
+        let mut params = vec![("title", title.clone())];
+        if clean_artist != "Unknown Artist" {
+            params.push(("artist", clean_artist.clone()));
+        }
+        if !generic_album {
+            params.push(("album", track.album.trim().to_string()));
+        }
+        if track.duration_ms > 5_000 {
+            params.push(("duration_ms", track.duration_ms.to_string()));
+            params.push(("tolerance", String::from("5")));
+        }
+        if let Some(ref sid) = track.source_id {
+            if track.source == "spotify" {
+                params.push(("spotify_id", sid.clone()));
+            } else if matches!(track.source.as_str(), "ytm" | "youtube") {
+                params.push(("yt_id", sid.clone()));
+            }
+        }
+
+        let Ok(resp) = client
+            .get(LASTWAVE_LYRICS_URL)
+            .timeout(Duration::from_secs(7))
+            .header("User-Agent", LASTWAVE_USER_AGENT)
+            .query(&params)
+            .send()
+            .await
+        else {
+            continue;
+        };
+
+        if resp.status().as_u16() == 429 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok());
+            note_lastwave_rate_limit(retry_after);
+            return fallback_line;
+        }
+
+        if resp.status().is_success() {
+            if let Ok(payload) = resp.json::<LastWaveLyricsResp>().await {
+                if let Some(parsed) = parse_lastwave_resp(&payload, &track.id, track.duration_ms) {
+                    if parsed.sync_mode == "word" {
+                        return Some(parsed);
+                    }
+                    if fallback_line.is_none() {
+                        fallback_line = Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    if is_lastwave_cooled_down() {
+        return fallback_line;
+    }
+
+    // Fallback: query /v1/search when /v1/lyrics misses (404)
+    let search_title = &title_variants[0];
+    let q = if clean_artist != "Unknown Artist" {
+        format!("{search_title} {clean_artist}")
+    } else {
+        search_title.clone()
+    };
+    let mut s_params = vec![("q", q), ("title", search_title.clone()), ("limit", String::from("8"))];
+    if clean_artist != "Unknown Artist" {
+        s_params.push(("artist", clean_artist.clone()));
+    }
+
+    if let Ok(resp) = client
+        .get(LASTWAVE_SEARCH_URL)
+        .timeout(Duration::from_secs(7))
+        .header("User-Agent", LASTWAVE_USER_AGENT)
+        .query(&s_params)
+        .send()
+        .await
+    {
+        if resp.status().as_u16() == 429 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok());
+            note_lastwave_rate_limit(retry_after);
+            return fallback_line;
+        }
+        if resp.status().is_success() {
+            if let Ok(raw_json) = resp.json::<Value>().await {
+                let candidates = parse_lastwave_search_results(raw_json);
+                if let Some(best) = pick_best_lastwave_candidate(&candidates, track, search_title, &clean_artist) {
+                    if let Some(parsed) = parse_lastwave_resp(best, &track.id, track.duration_ms) {
+                        if parsed.sync_mode == "word" || fallback_line.is_none() {
+                            return Some(parsed);
+                        }
+                    } else if let Some(hit_id) = best.id {
+                        let track_url = format!("{LASTWAVE_TRACK_URL}/{hit_id}");
+                        if let Ok(tr_resp) = client
+                            .get(&track_url)
+                            .timeout(Duration::from_secs(7))
+                            .header("User-Agent", LASTWAVE_USER_AGENT)
+                            .send()
+                            .await
+                        {
+                            if tr_resp.status().is_success() {
+                                if let Ok(full_rec) = tr_resp.json::<LastWaveLyricsResp>().await {
+                                    if let Some(parsed) = parse_lastwave_resp(&full_rec, &track.id, track.duration_ms) {
+                                        if parsed.sync_mode == "word" || fallback_line.is_none() {
+                                            return Some(parsed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fallback_line
+}
+
+fn parse_lastwave_search_results(raw: Value) -> Vec<LastWaveLyricsResp> {
+    let items_opt = match raw {
+        Value::Array(arr) => Some(arr),
+        Value::Object(mut map) => map
+            .remove("results")
+            .or_else(|| map.remove("tracks"))
+            .or_else(|| map.remove("items"))
+            .or_else(|| map.remove("data"))
+            .and_then(|v| v.as_array().cloned()),
+        _ => None,
+    };
+    let Some(arr) = items_opt else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|item| serde_json::from_value::<LastWaveLyricsResp>(item).ok())
+        .collect()
+}
+
+fn pick_best_lastwave_candidate<'a>(
+    candidates: &'a [LastWaveLyricsResp],
+    track: &TrackInfo,
+    clean_title: &str,
+    clean_artist: &str,
+) -> Option<&'a LastWaveLyricsResp> {
+    let target_title = clean_title.to_ascii_lowercase();
+    let target_artist = clean_artist.to_ascii_lowercase();
+    let target_ms = track.duration_ms;
+
+    candidates
+        .iter()
+        .filter_map(|c| {
+            let mut score: i64 = 0;
+            let sync = c
+                .sync_type
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let has_words = sync == "word" || c.lines.iter().any(|l| !l.words.is_empty());
+            let has_lines = !c.lines.is_empty()
+                || c.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || c.id.is_some();
+            if !has_lines {
+                return None;
+            }
+            if has_words {
+                score += 400;
+            } else if sync == "line" {
+                score += 220;
+            } else {
+                score += 80;
+            }
+
+            if let Some(ref ct) = c.title {
+                let ctl = ct.to_ascii_lowercase();
+                if ctl == target_title {
+                    score += 280;
+                } else if ctl.contains(&target_title) || target_title.contains(&ctl) {
+                    score += 140;
+                }
+            }
+            if let Some(ref ca) = c.artist {
+                let cal = ca.to_ascii_lowercase();
+                if cal == target_artist {
+                    score += 250;
+                } else if cal.contains(&target_artist) || target_artist.contains(&cal) {
+                    score += 120;
+                }
+            }
+            if target_ms > 5_000 {
+                let cand_ms = c
+                    .duration_ms
+                    .or_else(|| c.duration.map(|d| (d.max(0.0) * 1000.0).round() as u64));
+                if let Some(cms) = cand_ms {
+                    let diff = cms.abs_diff(target_ms);
+                    if diff <= 3_000 {
+                        score += 180;
+                    } else if diff <= 8_000 {
+                        score += 80;
+                    } else if diff > 25_000 {
+                        score -= 220;
+                    }
+                }
+            }
+
+            if score >= 260 {
+                Some((score, c))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, c)| c)
+}
+
+fn parse_lastwave_resp(
+    payload: &LastWaveLyricsResp,
+    track_id: &str,
+    track_duration_ms: u64,
+) -> Option<LyricsTrack> {
+    if payload.lines.is_empty() {
+        if let Some(ref lrc) = payload.synced_lyrics {
+            let parsed = parse_lrc(lrc, track_id, "LastWave (Line)", track_duration_ms);
+            if !parsed.lines.is_empty() {
+                return Some(parsed);
+            }
+        }
+        if let Some(ref plain) = payload.plain_lyrics {
+            let parsed = parse_plain_lyrics(plain, track_id, "LastWave (Plain)");
+            if !parsed.lines.is_empty() {
+                return Some(parsed);
+            }
+        }
+        return None;
+    }
+
+    let sync_kind = payload
+        .sync_type
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if sync_kind == "plain" {
+        let joined = payload
+            .lines
+            .iter()
+            .filter_map(|l| l.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = parse_plain_lyrics(&joined, track_id, "LastWave (Plain)");
+        return if parsed.lines.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        };
+    }
+
+    let mut parsed_lines: Vec<LyricLine> = Vec::with_capacity(payload.lines.len());
+    let mut any_word_synced = false;
+
+    for (idx, item) in payload.lines.iter().enumerate() {
+        let mut words = parse_lastwave_words(&item.words);
+        let raw_text = item
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+        if raw_text.is_empty() || is_credit_metadata_line(&raw_text) {
+            continue;
+        }
+
+        let start_ms = item
+            .start
+            .or_else(|| words.first().map(|w| w.start_ms))
+            .unwrap_or(0);
+        let next_start = payload
+            .lines
+            .get(idx + 1)
+            .and_then(|next| next.start.or_else(|| next.words.first().and_then(|w| w.start)));
+        let fallback_end = next_start
+            .filter(|ns| *ns > start_ms)
+            .unwrap_or_else(|| {
+                if track_duration_ms > start_ms {
+                    (start_ms + 3_800).min(track_duration_ms)
+                } else {
+                    start_ms + 3_800
+                }
+            });
+        let end_ms = item
+            .end
+            .or_else(|| words.last().map(|w| w.end_ms))
+            .unwrap_or(fallback_end)
+            .max(start_ms + 240);
+
+        let is_word_line = !words.is_empty();
+        if is_word_line {
+            any_word_synced = true;
+        } else {
+            words = synthesize_word_timings(&raw_text, start_ms, end_ms);
+        }
+
+        parsed_lines.push(LyricLine {
+            start_ms,
+            end_ms,
+            text: raw_text,
+            romanized: None,
+            words,
+            is_word_synced: is_word_line,
+        });
+    }
+
+    if parsed_lines.is_empty() {
+        return None;
+    }
+
+    parsed_lines.sort_by_key(|l| l.start_ms);
+
+    let is_word = any_word_synced || sync_kind == "word";
+    let mode = if any_word_synced {
+        "word"
+    } else if is_word || sync_kind == "line" || parsed_lines.iter().any(|l| l.start_ms > 0) {
+        "line"
+    } else {
+        "plain"
+    };
+    let source_label = match mode {
+        "word" => "LastWave (Word Sync)",
+        "line" => "LastWave (Line)",
+        _ => "LastWave (Plain)",
+    };
+
+    Some(LyricsTrack {
+        track_id: track_id.to_string(),
+        sync_mode: String::from(mode),
+        source: String::from(source_label),
+        lines: parsed_lines,
+    })
+}
+
+fn parse_lastwave_words(raw_words: &[LastWaveWord]) -> Vec<LyricWord> {
+    if raw_words.is_empty() {
+        return Vec::new();
+    }
+
+    let has_timed = raw_words.iter().any(|w| w.start.is_some());
+    if !has_timed {
+        return Vec::new();
+    }
+
+    let has_whitespace = raw_words.iter().any(|w| {
+        w.text
+            .as_deref()
+            .is_some_and(|t| t.chars().any(char::is_whitespace))
+    });
+
+    if has_whitespace {
+        let pieces = raw_words
+            .iter()
+            .filter_map(|w| {
+                let start = w.start?;
+                let end = w.end.unwrap_or(start + 180).max(start + 60);
+                let raw = w.text.as_deref()?;
+                let ends_space = raw.chars().last().is_some_and(char::is_whitespace);
+                let clean = raw.trim();
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some((start, end, clean.to_string(), ends_space))
+                }
+            })
+            .collect();
+        return merge_syllable_pieces(pieces);
+    }
+
+    raw_words
+        .iter()
+        .filter_map(|w| {
+            let start = w.start?;
+            let end = w.end.unwrap_or(start + 180).max(start + 60);
+            let clean = w.text.as_deref()?.trim();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(LyricWord {
+                    text: clean.to_string(),
+                    romanized: None,
+                    start_ms: start,
+                    end_ms: end,
+                })
+            }
+        })
+        .collect()
 }
 
 /// Parses Apple Music TTML `<p begin="..." end="..."><span begin="..." end="...">...</span></p>` payloads.
@@ -2303,5 +2814,81 @@ mod tests {
             "Young Girl A"
         );
         assert_eq!(clean_artist_name("Siinamota - Topic"), "Siinamota");
+    }
+
+    #[test]
+    fn parses_lastwave_word_and_syllable_lyrics() {
+        let json_str = r#"{
+            "id": 2,
+            "title": "Wildest Dreams",
+            "artist": "Taylor Swift",
+            "durationMs": 220420,
+            "syncType": "word",
+            "source": "lastwave",
+            "lines": [
+                {
+                    "start": 8410,
+                    "end": 12200,
+                    "text": "He said, Let's go",
+                    "words": [
+                        { "text": "He ", "start": 8410, "end": 8690 },
+                        { "text": "said, ", "start": 8690, "end": 9100 },
+                        { "text": "Let", "start": 9100, "end": 9250 },
+                        { "text": "'s ", "start": 9250, "end": 9420 },
+                        { "text": "go", "start": 9420, "end": 12200 }
+                    ]
+                }
+            ]
+        }"#;
+        let payload: LastWaveLyricsResp = serde_json::from_str(json_str).expect("valid lastwave json");
+        let parsed = parse_lastwave_resp(&payload, "lw_1", 220_420).expect("should parse lastwave words");
+        assert_eq!(parsed.sync_mode, "word");
+        assert_eq!(parsed.source, "LastWave (Word Sync)");
+        assert_eq!(parsed.lines.len(), 1);
+        assert!(parsed.lines[0].is_word_synced);
+        let words: Vec<&str> = parsed.lines[0].words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(words, vec!["He", "said,", "Let's", "go"]);
+        assert_eq!(parsed.lines[0].words[2].start_ms, 9100);
+        assert_eq!(parsed.lines[0].words[2].end_ms, 9420);
+    }
+
+    #[test]
+    fn picks_best_lastwave_search_candidate_favoring_word_sync() {
+        let track = TrackInfo {
+            id: String::from("sp_123"),
+            path: String::new(),
+            title: String::from("Wildest Dreams"),
+            artist: String::from("Taylor Swift"),
+            album: String::from("1989"),
+            duration_ms: 220_000,
+            cover_data_url: None,
+            cover_url: None,
+            source: String::from("spotify"),
+            source_id: Some(String::from("abc")),
+            is_demo: false,
+            cached: false,
+        };
+        let search_json = json!({
+            "results": [
+                {
+                    "id": 10,
+                    "title": "Wildest Dreams",
+                    "artist": "Taylor Swift",
+                    "durationMs": 220400,
+                    "syncType": "line"
+                },
+                {
+                    "id": 20,
+                    "title": "Wildest Dreams",
+                    "artist": "Taylor Swift",
+                    "durationMs": 220420,
+                    "syncType": "word"
+                }
+            ]
+        });
+        let candidates = parse_lastwave_search_results(search_json);
+        let best = pick_best_lastwave_candidate(&candidates, &track, "Wildest Dreams", "Taylor Swift")
+            .expect("should pick candidate");
+        assert_eq!(best.id, Some(20));
     }
 }

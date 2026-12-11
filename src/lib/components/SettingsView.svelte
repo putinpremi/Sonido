@@ -1,6 +1,7 @@
 <script lang="ts">
   import ProviderLogo from "./ProviderLogo.svelte";
   import type {
+    AppUpdateState,
     AudioDeviceInfo,
     DiscordRpcConfig,
     DiscordRpcStatus,
@@ -17,6 +18,7 @@
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
     discordRpcStatus: DiscordRpcStatus | null;
+    appUpdate: AppUpdateState;
     eqState: EqStateResponse;
     accountsLibrary: SyncedLibraryPayload;
     isSyncingAccounts: boolean;
@@ -29,6 +31,7 @@
     onSetDownloadConfig: (maxBytes?: number, autoCachePlays?: number) => Promise<void>;
     onSetDiscordRpcConfig: (config: DiscordRpcConfig) => Promise<void>;
     onRefreshDiscordRpcStatus: () => void;
+    onCheckUpdate: () => Promise<void>;
     onUpdateEqConfig: (config: EqConfig) => void;
     onSelectEqPreset: (preset: string) => void;
     onImportAutoeqFile: () => void;
@@ -53,6 +56,7 @@
     preferredDevice,
     resolverStatus,
     discordRpcStatus,
+    appUpdate,
     eqState,
     accountsLibrary,
     isSyncingAccounts,
@@ -65,6 +69,7 @@
     onSetDownloadConfig,
     onSetDiscordRpcConfig,
     onRefreshDiscordRpcStatus,
+    onCheckUpdate,
     onUpdateEqConfig,
     onSelectEqPreset,
     onImportAutoeqFile,
@@ -1099,6 +1104,81 @@
         <p class="dl-hint">{discordRpcStatus.lastError}. Make sure Discord desktop app is open.</p>
       {/if}
     </div>
+
+    <!-- Software Updates (Update button is strictly in Settings only) -->
+    <div class="glass-card span-wide">
+      <div class="card-top">
+        <div>
+          <div class="eq-title-row">
+            <h3>Software Updates</h3>
+            <span
+              class="eq-badge"
+              class:active={appUpdate.phase === "up_to_date" || appUpdate.phase === "downloading" || appUpdate.phase === "installing"}
+            >
+              {#if appUpdate.phase === "checking"}
+                CHECKING...
+              {:else if appUpdate.phase === "downloading"}
+                DOWNLOADING {appUpdate.progressPct}%
+              {:else if appUpdate.phase === "installing"}
+                INSTALLING...
+              {:else if appUpdate.phase === "up_to_date"}
+                UP TO DATE
+              {:else if appUpdate.phase === "error"}
+                CHECK FAILED
+              {:else}
+                v{appUpdate.currentVersion}
+              {/if}
+            </span>
+          </div>
+          <p>
+            Current version: <strong>v{appUpdate.currentVersion}</strong> · Automatically checks and installs signed updates when Sonido opens.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          class="glass-btn primary"
+          disabled={appUpdate.phase === "checking" || appUpdate.phase === "downloading" || appUpdate.phase === "installing"}
+          onclick={onCheckUpdate}
+        >
+          {#if appUpdate.phase === "checking"}
+            Checking...
+          {:else if appUpdate.phase === "downloading"}
+            Downloading ({appUpdate.progressPct}%)
+          {:else if appUpdate.phase === "installing"}
+            Installing...
+          {:else}
+            Check for Updates
+          {/if}
+        </button>
+      </div>
+
+      {#if appUpdate.phase === "downloading" || appUpdate.phase === "installing"}
+        <div class="update-progress-wrap">
+          <div class="update-progress-track">
+            <div class="update-progress-fill" style={`width: ${appUpdate.progressPct}%`}></div>
+          </div>
+          <span class="dl-hint">
+            {#if appUpdate.phase === "installing"}
+              Installing v{appUpdate.availableVersion} and restarting Sonido...
+            {:else if appUpdate.totalBytes > 0}
+              Downloading v{appUpdate.availableVersion} · {formatBytes(appUpdate.downloadedBytes)} / {formatBytes(appUpdate.totalBytes)}
+            {:else}
+              Downloading v{appUpdate.availableVersion}...
+            {/if}
+          </span>
+        </div>
+      {:else if appUpdate.error}
+        <p class="dl-hint update-err">{appUpdate.error}</p>
+      {:else}
+        <p class="dl-hint">
+          {#if appUpdate.lastCheckedMs}
+            Last checked at {new Date(appUpdate.lastCheckedMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.
+          {/if}
+          Signed auto-updates work automatically on installed NSIS/MSI builds.
+        </p>
+      {/if}
+    </div>
   </div>
 </section>
 
@@ -1777,5 +1857,31 @@
   .dl-apply-btn:disabled {
     opacity: 0.4;
     cursor: default;
+  }
+
+  .update-progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .update-progress-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--bg-glass-pill);
+    border: 1px solid var(--glass-border);
+    overflow: hidden;
+  }
+
+  .update-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.16s ease-out;
+  }
+
+  .update-err {
+    color: #f87171;
   }
 </style>

@@ -95,6 +95,7 @@ pub fn scan_audio_folder(dir: &Path) -> Vec<TrackInfo> {
     tracks
 }
 
+#[cfg(test)]
 pub fn demo_track_info() -> TrackInfo {
     TrackInfo {
         id: String::from("__sonido_demo_synth__"),

@@ -70,6 +70,20 @@ export function refreshTasteRecommendations(): Promise<SyncedLibraryPayload> {
   return invoke<SyncedLibraryPayload>("refresh_taste_recommendations");
 }
 
+export function getAutoplayRecommendations(
+  seedTrack: TrackInfo,
+  excludeIds: string[],
+  excludeKeys: string[],
+  limit = 6,
+): Promise<TrackInfo[]> {
+  return invoke<TrackInfo[]>("get_autoplay_recommendations", {
+    seedTrack,
+    excludeIds,
+    excludeKeys,
+    limit,
+  });
+}
+
 export function setSpotifyClientId(clientId: string): Promise<SyncedLibraryPayload> {
   return invoke<SyncedLibraryPayload>("set_spotify_client_id", { clientId });
 }
@@ -119,10 +133,6 @@ export function playTrack(track: TrackInfo): Promise<PlaybackSnapshot> {
 
 export function prefetchTrack(track: TrackInfo): Promise<void> {
   return invoke<void>("prefetch_track", { track });
-}
-
-export function playDemo(): Promise<PlaybackSnapshot> {
-  return invoke<PlaybackSnapshot>("play_demo");
 }
 
 export function togglePlayPause(): Promise<PlaybackSnapshot> {

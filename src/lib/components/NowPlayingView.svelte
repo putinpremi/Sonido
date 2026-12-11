@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { ColorPalette, LyricsTrack, TrackInfo } from "../types";
+  import type { RepeatMode } from "../playbackOrder";
 
   interface Props {
     currentTrack: TrackInfo | null;
@@ -21,10 +22,16 @@
     lyrics: LyricsTrack | null;
     activeLyricText: string;
     lowEndMode: boolean;
+    shuffleEnabled: boolean;
+    repeatMode: RepeatMode;
+    autoQueueEnabled: boolean;
     onTogglePlay: () => void;
     onPrev: () => void;
     onNext: () => void;
     onStop: () => void;
+    onToggleShuffle: () => void;
+    onCycleRepeat: () => void;
+    onToggleAutoQueue: () => void;
     onSeekCommitMs: (ms: number) => void;
     onOpenLyrics: () => void;
     onOpenCinemaStage: () => void;
@@ -45,10 +52,16 @@
     spectrum,
     activeLyricText,
     lowEndMode,
+    shuffleEnabled,
+    repeatMode,
+    autoQueueEnabled,
     onTogglePlay,
     onPrev,
     onNext,
     onStop,
+    onToggleShuffle,
+    onCycleRepeat,
+    onToggleAutoQueue,
     onSeekCommitMs,
     onOpenLyrics,
     onOpenCinemaStage,
@@ -166,6 +179,19 @@
 
       <!-- Frosted Glass Transport Controls -->
       <div class="np-transport">
+        <button
+          type="button"
+          class="glass-circle"
+          class:active={shuffleEnabled}
+          aria-pressed={shuffleEnabled}
+          onclick={onToggleShuffle}
+          title={shuffleEnabled ? "Shuffle: On" : "Shuffle: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
         <button type="button" class="glass-circle" onclick={onPrev} title="Previous">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
             <path d="M6 6h2v12H6zm3.5 6 9-6v12z" />
@@ -189,6 +215,38 @@
         <button type="button" class="glass-circle" onclick={onNext} title="Next">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
             <path d="M16 6h2v12h-2zM5.5 18l9-6-9-6z" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="glass-circle repeat-btn"
+          class:active={repeatMode !== "off"}
+          aria-label={`Repeat: ${repeatMode}`}
+          onclick={onCycleRepeat}
+          title={repeatMode === "one" ? "Repeat: One" : repeatMode === "all" ? "Repeat: All" : "Repeat: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="m17 2 4 4-4 4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 11v-1a4 4 0 0 1 4-4h14" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="m7 22-4-4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M21 13v1a4 4 0 0 1-4 4H3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          {#if repeatMode === "one"}
+            <span class="repeat-one-badge">1</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="glass-circle"
+          class:active={autoQueueEnabled}
+          aria-pressed={autoQueueEnabled}
+          onclick={onToggleAutoQueue}
+          title={autoQueueEnabled ? "Auto-Add YTM & Spotify Songs: On" : "Auto-Add YTM & Spotify Songs: Off"}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
 
@@ -380,6 +438,7 @@
   }
 
   .glass-circle {
+    position: relative;
     width: 44px;
     height: 44px;
     border-radius: 999px;
@@ -389,12 +448,29 @@
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: background 0.14s ease, transform 0.12s ease;
+    transition: background 0.14s ease, transform 0.12s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
   .glass-circle:hover {
     background: var(--bg-card-hover);
     transform: translateY(-1px);
+  }
+
+  .glass-circle.active {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: transparent;
+  }
+
+  .repeat-one-badge {
+    position: absolute;
+    font-size: 0.62rem;
+    font-weight: 800;
+    line-height: 1;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
   }
 
   .glass-play-pill {

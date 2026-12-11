@@ -52,24 +52,56 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Prepare release version & updater signing config
+        id: prep
+        shell: pwsh
+        run: |
+          $pkgPath = "package.json"
+          $confPath = "src-tauri/tauri.conf.json"
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+
+          if ($env:GITHUB_REF -like "refs/tags/v*" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') {
+            $buildVersion = $Matches[1]
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $parts = $pkg.version.Split(".")
+            $majMin = if ($parts.Count -ge 2) { "$($parts[0]).$($parts[1])" } else { "0.1" }
+            $buildVersion = "$majMin.$env:GITHUB_RUN_NUMBER"
+            $tag = "v$buildVersion"
+          }
+
+          $pkg.version = $buildVersion
+          $conf.version = $buildVersion
+
+          $hasSigningKey = -not [string]::IsNullOrWhiteSpace($env:HAS_SIGNING_KEY)
+          if (-not $hasSigningKey) {
+            Write-Warning "TAURI_SIGNING_PRIVATE_KEY secret is not set; building unsigned installers without updater artifacts."
+            $conf.bundle.createUpdaterArtifacts = $false
+          }
+
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content -Path $pkgPath -Encoding UTF8
+          $conf | ConvertTo-Json -Depth 16 | Set-Content -Path $confPath -Encoding UTF8
+
+          "build_version=$buildVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+
       - name: Build Tauri Windows release & installer
         run: npm run tauri build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
       - name: Prepare release metadata, changelog & assets
         id: meta
         shell: pwsh
         run: |
-          $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
-          $version = $pkg.version
+          $version = "${{ steps.prep.outputs.build_version }}"
+          $tag = "${{ steps.prep.outputs.tag }}"
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-
-          if ($env:GITHUB_REF -like "refs/tags/*") {
-            $tag = $env:GITHUB_REF_NAME
-            $releaseName = "Sonido $tag"
-          } else {
-            $tag = "v$version-b$env:GITHUB_RUN_NUMBER"
-            $releaseName = "Sonido v$version (Build #$env:GITHUB_RUN_NUMBER)"
-          }
+          $releaseName = "Sonido $tag"
 
           $prevTag = git describe --tags --abbrev=0 --exclude="$tag" 2>$null
           if ($LASTEXITCODE -eq 0 -and $prevTag) {
@@ -90,12 +122,35 @@ jobs:
             Copy-Item $standaloneExe "release-assets/Sonido-$tag-portable-x64.exe" -Force
           }
 
-          Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem "src-tauri/target/release/bundle/nsis" -Include "*.exe","*.sig","*.zip" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item $_.FullName "release-assets/$($_.Name)" -Force
           }
 
-          Get-ChildItem "src-tauri/target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem "src-tauri/target/release/bundle/msi" -Include "*.msi","*.sig","*.zip" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item $_.FullName "release-assets/$($_.Name)" -Force
+          }
+
+          $sigFile = Get-ChildItem "release-assets" -Filter "*-setup.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $sigFile) {
+            $sigFile = Get-ChildItem "release-assets" -Filter "*.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if ($sigFile) {
+            $installerName = $sigFile.Name -replace '\.sig$', ''
+            if (Test-Path "release-assets/$installerName") {
+              $sigText = (Get-Content $sigFile.FullName -Raw).Trim()
+              $manifest = [ordered]@{
+                version = $version
+                notes = "Sonido $tag`n`n$changesText"
+                pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                platforms = [ordered]@{
+                  "windows-x86_64" = [ordered]@{
+                    signature = $sigText
+                    url = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$installerName"
+                  }
+                }
+              }
+              $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path "release-assets/latest.json" -Encoding UTF8
+            }
           }
 
           $assetList = (Get-ChildItem "release-assets" | ForEach-Object {
